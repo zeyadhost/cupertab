@@ -135,42 +135,53 @@ impl Interp {
         match ticks {
             None => self.step(mem).err(),
             Some(ticks) => {
-                let mut remaining = *ticks;
-                let mut result = None;
-                let mut block_entry = true;
-                while remaining > 0 {
-                    if (block_entry || self.branched) && self.natives.may_start(self.regs[15]) {
-                        if let Some(count) = self.run_native(mem, remaining) {
-                            let count = u64::from(count).min(remaining);
-                            block_entry = true;
-                            remaining -= count;
-                            continue;
-                        }
-                    }
-                    // Profile branch targets and sample long straight-line
-                    // sequences instead of hashing each interpreted PC.
-                    #[cfg(target_os = "emscripten")]
-                    if self.jit.enabled()
-                        && (block_entry || self.branched || self.regs[15] & jit::SAMPLE_MASK == 0)
-                    {
-                        let count = self.run_jit(mem, remaining);
-                        if count != 0 {
-                            block_entry = true;
-                            remaining -= u64::from(count);
-                            continue;
-                        }
-                    }
-                    block_entry = false;
-                    remaining -= 1;
-                    if let Err(e) = self.step(mem) {
-                        result = Some(e);
-                        break;
-                    }
+                // The JIT can turn itself off during a run, but it cannot
+                // enable itself. Keep the default loop free of JIT checks.
+                #[cfg(target_os = "emscripten")]
+                if self.jit.enabled() {
+                    return self.run_ticks::<true>(mem, ticks);
                 }
-                *ticks = remaining;
-                result
+                self.run_ticks::<false>(mem, ticks)
             }
         }
+    }
+
+    fn run_ticks<const TRY_JIT: bool>(&mut self, mem: &mut Mem, ticks: &mut u64) -> Option<Exit> {
+        let mut remaining = *ticks;
+        let mut result = None;
+        let mut block_entry = true;
+        while remaining > 0 {
+            if (block_entry || self.branched) && self.natives.may_start(self.regs[15]) {
+                if let Some(count) = self.run_native(mem, remaining) {
+                    let count = u64::from(count).min(remaining);
+                    block_entry = true;
+                    remaining -= count;
+                    continue;
+                }
+            }
+            // Profile branch targets and sample long straight-line
+            // sequences instead of hashing each interpreted PC.
+            #[cfg(target_os = "emscripten")]
+            if TRY_JIT
+                && self.jit.enabled()
+                && (block_entry || self.branched || self.regs[15] & jit::SAMPLE_MASK == 0)
+            {
+                let count = self.run_jit(mem, remaining);
+                if count != 0 {
+                    block_entry = true;
+                    remaining -= u64::from(count);
+                    continue;
+                }
+            }
+            block_entry = false;
+            remaining -= 1;
+            if let Err(e) = self.step(mem) {
+                result = Some(e);
+                break;
+            }
+        }
+        *ticks = remaining;
+        result
     }
 
     #[inline(always)]

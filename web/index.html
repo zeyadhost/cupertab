@@ -46,7 +46,7 @@
   #clear, #reload { background: none; border: 0; padding: 0; color: #8cf; font: inherit;
                     cursor: pointer; text-decoration: underline; }
   #reload { margin-right: 12px; }
-  #clear:disabled { color: #666; cursor: default; }
+  #clear:disabled, #reload:disabled { color: #666; cursor: default; }
   #log { width: min(900px, 100%); height: 220px; overflow: auto; background: #000; color: #9c9;
          font: 12px/1.4 ui-monospace, monospace; padding: 8px; box-sizing: border-box;
          white-space: pre-wrap; border-radius: 6px; }
@@ -115,6 +115,7 @@ enter the root filesystem key for your own firmware. This browser remembers it a
   let firmwareReady = false;
   let hasStopped = false;
   let hasCrashed = false;
+  let clearingSavedData = false;
   // Lines are batched into one DOM update per frame, since touchHLE can log
   // hundreds of lines a second and each update re-lays out the page.
   let pendingLog = '';
@@ -177,7 +178,7 @@ enter the root filesystem key for your own firmware. This browser remembers it a
         canvas.style.height = size.height + 'px';
       }
       clearButton.hidden = !globalThis.caches;
-      clearButton.disabled = false;
+      clearButton.disabled = clearingSavedData;
     }
   }
   function crashed(error) {
@@ -217,16 +218,23 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     })
     .catch(() => {});
   clearButton.addEventListener('click', async () => {
+    clearingSavedData = true;
     clearButton.disabled = true;
+    reloadButton.disabled = true;
     try {
-      await Promise.all(savedCaches.map((name) => caches.delete(name)));
+      const results = await Promise.allSettled(savedCaches.map((name) => caches.delete(name)));
+      const failure = results.find((result) => result.status === 'rejected');
+      if (failure) throw failure.reason;
       try { localStorage.removeItem(lastIpswStorage); } catch (e) {}
       statusEl.textContent = 'Saved data cleared. The next boot unpacks the IPSW again.';
       clearButton.hidden = true;
     } catch (e) {
       statusEl.textContent = 'Could not clear the saved data.';
+    } finally {
+      clearingSavedData = false;
+      clearButton.disabled = false;
+      reloadButton.disabled = false;
     }
-    clearButton.disabled = false;
   });
   const sha256 = async (bytes) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
     (byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -602,7 +610,7 @@ enter the root filesystem key for your own firmware. This browser remembers it a
       (path) => ['--boot-firmware=' + path, '--rootfs-key=' + key, ...installs]);
   });
 </script>
-<script src="touchHLE.data.js"></script>
-<script async src="touchHLE.js"></script>
+<script src="touchHLE.data.js" onerror="crashed('Could not load touchHLE.data.js')"></script>
+<script async src="touchHLE.js" onerror="crashed('Could not load touchHLE.js')"></script>
 </body>
 </html>

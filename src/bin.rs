@@ -8,7 +8,26 @@
 #![allow(non_snake_case)]
 
 fn main() -> Result<(), String> {
-    let result = touchHLE::main(std::env::args());
+    let run = || touchHLE::main(std::env::args());
+    #[cfg(not(target_os = "emscripten"))]
+    let result = run();
+    #[cfg(target_os = "emscripten")]
+    let result = match std::panic::catch_unwind(run) {
+        Ok(result) => result,
+        Err(payload) => {
+            extern "C" {
+                fn touchhle_report_panic(message: *const u8, len: usize);
+            }
+            // The exception reaching JavaScript may not carry the Rust message.
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("Rust panic");
+            unsafe { touchhle_report_panic(message.as_ptr(), message.len()) };
+            std::panic::resume_unwind(payload);
+        }
+    };
     // Let the web page know the emulator stopped, so it can offer to load
     // another app.
     #[cfg(target_os = "emscripten")]

@@ -40,12 +40,13 @@
   label.button { background: #2a6; color: #fff; padding: 10px 18px; border-radius: 8px; cursor: pointer; }
   label.button.disabled { background: #444; cursor: default; }
   #canvas { background: #000; display: none; outline: none; }
-  #status { color: #fc6; min-height: 1.5em; }
+  #status { color: #fc6; min-height: 1.5em; overflow-wrap: anywhere; }
   #home { display: none; background: #333; color: #fff; border: 0; padding: 10px 18px;
           border-radius: 8px; cursor: pointer; }
-  #clear { background: none; border: 0; padding: 0; color: #8cf; font: inherit; cursor: pointer;
-           text-decoration: underline; }
-  #clear:disabled { color: #666; cursor: default; }
+  #clear, #reload { background: none; border: 0; padding: 0; color: #8cf; font: inherit;
+                    cursor: pointer; text-decoration: underline; }
+  #reload { margin-right: 12px; }
+  #clear:disabled, #reload:disabled { color: #666; cursor: default; }
   #log { width: min(900px, 100%); height: 220px; overflow: auto; background: #000; color: #9c9;
          font: 12px/1.4 ui-monospace, monospace; padding: 8px; box-sizing: border-box;
          white-space: pre-wrap; border-radius: 6px; }
@@ -76,8 +77,9 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     <input type="file" id="install" accept=".ipa,.zip" multiple hidden disabled>
   </label>
 </div>
+<button id="reload" hidden>Reload</button>
 <button id="clear" hidden title="Removes the unpacked firmware and the saved iPhone data from this browser">Clear saved data</button>
-<div id="status"></div>
+<div id="status" role="status"></div>
 <canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
 <button id="home" title="Home button (or the Home key)">Home</button>
 <pre id="log"></pre>
@@ -92,6 +94,14 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     Module.canvas.focus();
   });
   const statusEl = document.getElementById('status');
+  const canvas = document.getElementById('canvas');
+  const reloadButton = document.getElementById('reload');
+  const clearButton = document.getElementById('clear');
+  reloadButton.addEventListener('click', () => location.reload());
+  let canvasSize;
+  new ResizeObserver(([{ contentRect }]) => {
+    if (contentRect.width && contentRect.height) canvasSize = contentRect;
+  }).observe(canvas);
   const input = document.getElementById('ipa');
   const label = document.getElementById('pick-label');
   const ipswInput = document.getElementById('ipsw');
@@ -103,6 +113,9 @@ enter the root filesystem key for your own firmware. This browser remembers it a
   try { keyInput.value = localStorage.getItem(keyStorage) || ''; } catch (e) {}
   const enteredKey = () => keyInput.value.replace(/\s+/g, '');
   let firmwareReady = false;
+  let hasStopped = false;
+  let hasCrashed = false;
+  let clearingSavedData = false;
   // Lines are batched into one DOM update per frame, since touchHLE can log
   // hundreds of lines a second and each update re-lays out the page.
   let pendingLog = '';
@@ -121,11 +134,12 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     touchHLEJit: new URLSearchParams(location.search).get('jit') === 'on',
     touchHLEFastUntil: 0,
     touchHLEFastStart: false,
-    canvas: document.getElementById('canvas'),
+    canvas,
     print: log,
     printErr: log,
-    setStatus: (s) => { statusEl.textContent = s; },
+    setStatus: (s) => { if (!hasStopped) statusEl.textContent = s; },
     onRuntimeInitialized() {
+      if (hasStopped) return;
       statusEl.textContent = '';
       label.firstChild.textContent = 'Choose .ipa';
       label.classList.remove('disabled');
@@ -137,21 +151,42 @@ enter the root filesystem key for your own firmware. This browser remembers it a
       installLabel.classList.remove('disabled');
       installInput.disabled = false;
     },
-    onAbort(what) { stopped('touchHLE crashed: ' + what); },
+    onAbort: crashed,
   };
   // The runtime can't run main() twice, so loading another app means reloading the page.
-  let hasStopped = false;
-  function stopped(message) {
+  function stopped(message, crash = false) {
     if (hasStopped) return;
     hasStopped = true;
+    hasCrashed = crash;
     statusEl.textContent = message + ' (details in the log below)';
     input.disabled = true;
     ipswInput.disabled = true;
+    installInput.disabled = true;
+    keyInput.disabled = true;
+    homeButton.disabled = true;
+    label.classList.add('disabled');
     ipswLabel.classList.add('disabled');
-    label.firstChild.textContent = 'Load another file';
-    label.classList.remove('disabled');
-    label.addEventListener('click', (e) => { e.preventDefault(); location.reload(); });
+    installLabel.classList.add('disabled');
+    reloadButton.textContent = crash ? 'Reload' : 'Load another file';
+    reloadButton.hidden = false;
+    if (crash) {
+      // SDL can reset the drawing buffer during shutdown. Keep its last visible size.
+      const bounds = canvas.getBoundingClientRect();
+      const size = bounds.width && bounds.height ? bounds : canvasSize;
+      if (size) {
+        canvas.style.width = size.width + 'px';
+        canvas.style.height = size.height + 'px';
+      }
+      clearButton.hidden = !globalThis.caches;
+      clearButton.disabled = clearingSavedData;
+    }
   }
+  function crashed(error) {
+    if (error === 'unwind') return;
+    const detail = error?.message || error;
+    stopped(detail ? 'touchHLE crashed: ' + detail : 'touchHLE crashed', true);
+  }
+  window.touchHLEPanicked = crashed;
   window.touchHLEExited = (code) => {
     if (code !== 0 && Module['touchHLEFirmware'] && !firmwareReady) {
       stopped('touchHLE could not open this IPSW. Check that the root filesystem key is the one for this firmware');
@@ -159,10 +194,8 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     }
     stopped(code === 0 ? 'touchHLE exited' : 'touchHLE could not run this file');
   };
-  window.addEventListener('error', (e) => { stopped('touchHLE crashed: ' + e.message); });
-  window.addEventListener('unhandledrejection', (e) => {
-    stopped('touchHLE crashed: ' + (e.reason && e.reason.message || e.reason));
-  });
+  window.addEventListener('error', (e) => crashed(e.error || e.message));
+  window.addEventListener('unhandledrejection', (e) => crashed(e.reason));
   const rootfsDir = '/touchHLE-web-rootfs-v1';
   const rootfsPath = rootfsDir + '/rootfs.dmg';
   const rootfsKey = new URL('rootfs-cache-v1', document.baseURI);
@@ -179,21 +212,29 @@ enter the root filesystem key for your own firmware. This browser remembers it a
   // are only reused by the build that decoded them.
   const build = '@TOUCHHLE_BUILD@';
   const savedCaches = ['touchHLE-web-rootfs-v1', 'touchHLE-web-snapshot-v1'];
-  const clearButton = document.getElementById('clear');
   (globalThis.caches ? caches.keys() : Promise.resolve([]))
-    .then((names) => { clearButton.hidden = !names.some((name) => savedCaches.includes(name)); })
+    .then((names) => {
+      if (!hasCrashed) clearButton.hidden = !names.some((name) => savedCaches.includes(name));
+    })
     .catch(() => {});
   clearButton.addEventListener('click', async () => {
+    clearingSavedData = true;
     clearButton.disabled = true;
+    reloadButton.disabled = true;
     try {
-      await Promise.all(savedCaches.map((name) => caches.delete(name)));
+      const results = await Promise.allSettled(savedCaches.map((name) => caches.delete(name)));
+      const failure = results.find((result) => result.status === 'rejected');
+      if (failure) throw failure.reason;
       try { localStorage.removeItem(lastIpswStorage); } catch (e) {}
       statusEl.textContent = 'Saved data cleared. The next boot unpacks the IPSW again.';
       clearButton.hidden = true;
     } catch (e) {
       statusEl.textContent = 'Could not clear the saved data.';
+    } finally {
+      clearingSavedData = false;
+      clearButton.disabled = false;
+      reloadButton.disabled = false;
     }
-    clearButton.disabled = false;
   });
   const sha256 = async (bytes) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
     (byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -432,6 +473,7 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     };
   }
   async function launch(file, dir, args) {
+    if (hasStopped) return;
     input.disabled = true;
     ipswInput.disabled = true;
     installInput.disabled = true;
@@ -456,6 +498,7 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     }).catch(() => null);
     const persistent = booting && await restoring;
     const data = persistent?.rootfs && await ipswStub(file).catch(() => null) || new Uint8Array(await file.arrayBuffer());
+    if (hasStopped) return;
     const path = dir + '/' + file.name.replace(/[^A-Za-z0-9._-]/g, '_');
     try { Module.FS.mkdir(dir); } catch (e) {}
     Module.FS.writeFile(path, data, { canOwn: true });
@@ -467,6 +510,7 @@ enter the root filesystem key for your own firmware. This browser remembers it a
         await prepareSnapshot(persistent, await reading).catch(() => log('Snapshot unavailable; booting without it.'));
       }
       window.touchHLEFirmwareReady = (extracted) => {
+        if (hasStopped) return;
         firmwareReady = true;
         try {
           localStorage.setItem(keyStorage, enteredKey());
@@ -483,7 +527,7 @@ enter the root filesystem key for your own firmware. This browser remembers it a
       // A save between two guest time slices sees every file as the guest
       // left it, like a device that loses power.
       saveData = () => {
-        if (!persistent || !firmwareReady) return;
+        if (hasCrashed || !persistent || !firmwareReady) return;
         let data;
         try { data = packDir(dataDir); } catch (e) { return; }
         persistent.cache.put(dataKey, new Response(data, {
@@ -501,6 +545,7 @@ enter the root filesystem key for your own firmware. This browser remembers it a
           .finally(() => Module.FS.unlink(sharedCachePath));
       };
     }
+    if (hasStopped) return;
     statusEl.textContent = booting
       ? 'Preparing firmware…'
       : 'Running ' + file.name;
@@ -531,7 +576,7 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     try {
       Module.callMain(args(path));
     } catch (e) {
-      if (e !== 'unwind') { stopped('touchHLE stopped: ' + e); throw e; }
+      if (e !== 'unwind') { crashed(e); throw e; }
     }
   }
   input.addEventListener('change', () => {
@@ -565,7 +610,7 @@ enter the root filesystem key for your own firmware. This browser remembers it a
       (path) => ['--boot-firmware=' + path, '--rootfs-key=' + key, ...installs]);
   });
 </script>
-<script src="touchHLE.data.js"></script>
-<script async src="touchHLE.js"></script>
+<script src="touchHLE.data.js" onerror="crashed('Could not load touchHLE.data.js')"></script>
+<script async src="touchHLE.js" onerror="crashed('Could not load touchHLE.js')"></script>
 </body>
 </html>

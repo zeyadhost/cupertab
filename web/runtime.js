@@ -5,6 +5,10 @@
  */
 
 addToLibrary({
+  touchhle_report_panic__deps: ['$UTF8ToString'],
+  touchhle_report_panic: (message, len) => {
+    globalThis.touchHLEPanicked?.(UTF8ToString(message, len));
+  },
   $touchHLEChannel: null,
   touchhle_yield__async: 'auto',
   touchhle_yield__deps: ['$touchHLEChannel'],

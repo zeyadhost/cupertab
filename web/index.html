@@ -33,16 +33,41 @@
   h1 { margin: 0; font-size: 22px; }
   p { margin: 0; max-width: 640px; text-align: center; color: #aaa; }
   a { color: #8cf; }
-  #picker { display: flex; gap: 12px; align-items: center; }
-  #key-row { display: flex; gap: 8px; align-items: center; }
-  #rootfs-key { width: 42ch; background: #222; color: #ddd; border: 1px solid #444; border-radius: 6px;
+  #picker { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; }
+  #key-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; width: 100%; }
+  #rootfs-key { width: min(42ch, 100%); box-sizing: border-box; background: #222; color: #ddd; border: 1px solid #444; border-radius: 6px;
                 padding: 6px 8px; font: 13px ui-monospace, monospace; }
   label.button { background: #2a6; color: #fff; padding: 10px 18px; border-radius: 8px; cursor: pointer; }
   label.button.disabled { background: #444; cursor: default; }
   #canvas { background: #000; display: none; outline: none; }
   #status { color: #fc6; min-height: 1.5em; overflow-wrap: anywhere; }
-  #home { display: none; background: #333; color: #fff; border: 0; padding: 10px 18px;
-          border-radius: 8px; cursor: pointer; }
+  #phone-stage { width: 100%; }
+  #phone { position: relative; width: min(100%, 381.0625px);
+           aspect-ratio: 1036 / 1916; margin: 0 auto; }
+  #phone-frame { display: block; width: 100%; height: 100%; pointer-events: none; }
+  #phone-screen { position: absolute; top: 16.075%; left: 8.495%;
+                  width: min(320px, calc(100% * 870 / 1036)); aspect-ratio: 2 / 3;
+                  background: #000; }
+  #phone:not(.unframed) #canvas { width: 100% !important; height: 100% !important;
+                                 touch-action: none; }
+  #phone.unframed { width: auto; aspect-ratio: auto; }
+  #phone.unframed #phone-screen { position: static; width: max-content; max-width: 100%;
+                                  aspect-ratio: auto; margin-inline: auto; }
+  #phone.unframed #phone-frame, #phone.unframed .phone-button { display: none; }
+  #phone-credit { margin-top: 8px; color: #979797; font-size: 13px; }
+  #phone-credit a { color: #adadad; text-underline-offset: 3px; }
+  #phone-credit a:hover, #phone-credit a:focus-visible { color: #ddd; }
+  .phone-button { position: absolute; padding: 0; background: transparent; border: 0;
+                  border-radius: 6px; cursor: pointer; touch-action: manipulation; }
+  .phone-button:disabled { cursor: default; }
+  .phone-button:not(:disabled):hover { background: rgb(255 255 255 / .1); }
+  .phone-button:not(:disabled):active { background: rgb(255 255 255 / .22); }
+  .phone-button:focus-visible { outline: 2px solid #8cf; outline-offset: 2px; }
+  #home { left: 41.7%; top: 86%; width: 17.5%; aspect-ratio: 1; border-radius: 50%; }
+  #sleep { left: 65.5%; top: -10px; width: 19%; height: 26px; }
+  #ringer { left: -10px; top: 12.6%; width: 32px; height: 32px;
+            transform: translateY(-50%); }
+  #ringer[aria-pressed="true"] { box-shadow: inset 3px 0 #eaa04d; }
   #clear, #reload { background: none; border: 0; padding: 0; color: #8cf; font: inherit;
                     cursor: pointer; text-decoration: underline; }
   #reload { margin-right: 12px; }
@@ -80,21 +105,43 @@ enter the root filesystem key for your own firmware. This browser remembers it a
 <button id="reload" hidden>Reload</button>
 <button id="clear" hidden title="Removes the unpacked firmware and the saved iPhone data from this browser">Clear saved data</button>
 <div id="status" role="status"></div>
-<canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
-<button id="home" title="Home button (or the Home key)">Home</button>
+<div id="phone-stage">
+  <div id="phone">
+    <!-- JoBot164, CC0. https://commons.wikimedia.org/wiki/File:IPhone_3G_or_3GS_digital_render.png -->
+    <img id="phone-frame" src="cupertab-iphone-3g.png" width="1036" height="1916" alt="">
+    <div id="phone-screen">
+      <canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
+    </div>
+    <button class="phone-button" id="home" type="button" data-key="Home"
+            aria-label="Home" title="Home (or the Home key)" disabled></button>
+    <button class="phone-button" id="sleep" type="button" data-key="F8"
+            aria-label="Sleep/Wake" title="Sleep/Wake" disabled></button>
+    <button class="phone-button" id="ringer" type="button"
+            aria-label="Silent mode" aria-pressed="false" title="Silent mode" disabled></button>
+  </div>
+  <p id="phone-credit">Made by <a href="https://zeyad.is-a.dev/">Zeyad</a></p>
+</div>
 <pre id="log"></pre>
 <script>
   const logEl = document.getElementById('log');
-  const homeButton = document.getElementById('home');
-  // SDL reads the key from the event, so this presses the Home key.
-  homeButton.addEventListener('click', () => {
-    for (const type of ['keydown', 'keyup']) {
-      Module.canvas.dispatchEvent(new KeyboardEvent(type, { key: 'Home', code: 'Home', bubbles: true }));
-    }
-    Module.canvas.focus();
-  });
   const statusEl = document.getElementById('status');
+  const phone = document.getElementById('phone');
   const canvas = document.getElementById('canvas');
+  const phoneButtons = phone.querySelectorAll('.phone-button');
+  for (const button of phoneButtons) {
+    button.addEventListener('click', (event) => {
+      let key = button.dataset.key;
+      if (button.id === 'ringer') {
+        const silent = button.getAttribute('aria-pressed') !== 'true';
+        button.setAttribute('aria-pressed', String(silent));
+        key = silent ? 'F7' : 'F6';
+      }
+      for (const type of ['keydown', 'keyup']) {
+        canvas.dispatchEvent(new KeyboardEvent(type, { key, code: key, bubbles: true }));
+      }
+      if (event.detail) canvas.focus({ preventScroll: true });
+    });
+  }
   const reloadButton = document.getElementById('reload');
   const clearButton = document.getElementById('clear');
   reloadButton.addEventListener('click', () => location.reload());
@@ -163,7 +210,7 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     ipswInput.disabled = true;
     installInput.disabled = true;
     keyInput.disabled = true;
-    homeButton.disabled = true;
+    for (const button of phoneButtons) button.disabled = true;
     label.classList.add('disabled');
     ipswLabel.classList.add('disabled');
     installLabel.classList.add('disabled');
@@ -550,10 +597,20 @@ enter the root filesystem key for your own firmware. This browser remembers it a
       ? 'Preparing firmware…'
       : 'Running ' + file.name;
     if (booting) {
+      // The frame uses these codes to reach SDL. Leave physical function keys
+      // to the browser so they cannot change a switch behind its web control.
+      canvas.addEventListener('keydown', (event) => {
+        if (event.isTrusted && ['F6', 'F7', 'F8'].includes(event.code)) {
+          event.stopImmediatePropagation();
+        }
+      }, { capture: true });
       // For browsers without message-channel yields, use fast scheduling
       // after release while the guest unlocks or opens an app.
       Module.canvas.addEventListener('pointerdown', (event) => {
-        if (event.isPrimary) Module['touchHLEFastUntil'] = 0;
+        if (event.isPrimary) {
+          canvas.focus({ preventScroll: true });
+          Module['touchHLEFastUntil'] = 0;
+        }
       });
       Module.canvas.addEventListener('pointerup', (event) => {
         if (event.isPrimary) Module['touchHLEFastUntil'] = performance.now() + 4500;
@@ -563,16 +620,19 @@ enter the root filesystem key for your own firmware. This browser remembers it a
       });
       window.touchHLEDisplay = (on) => {
         if (hasStopped) return;
-        if (on) Module['touchHLEFastStart'] = false;
+        if (on) {
+          Module['touchHLEFastStart'] = false;
+          for (const button of phoneButtons) button.disabled = false;
+        }
         // Save once the boot has settled, so the next boot is not a first boot.
         if (on && !dataSaveTimer) dataSaveTimer = setTimeout(saveData, 10000);
-        statusEl.textContent = on ? 'Running ' + file.name : 'Screen off. Tap it or press Home to wake it.';
+        statusEl.textContent = on ? 'Running ' + file.name : 'Screen off. Press Sleep/Wake or Home to wake it.';
       };
     }
     early.clear();
-    Module.canvas.style.display = 'block';
-    Module.canvas.focus();
-    if (dir === '/touchHLE_ipsw') homeButton.style.display = 'block';
+    phone.classList.toggle('unframed', !booting);
+    canvas.style.display = 'block';
+    canvas.focus({ preventScroll: true });
     try {
       Module.callMain(args(path));
     } catch (e) {

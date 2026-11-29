@@ -799,6 +799,31 @@ impl Kernel {
         }
     }
 
+    #[cfg(target_os = "emscripten")]
+    pub(super) fn graphics_silent_switch(&mut self, silent: bool) {
+        // SpringBoard handles kGSEventRingerOff and kGSEventRingerOn.
+        let kind: u32 = if silent { 1012 } else { 1013 };
+        let Some(&port) = self.ipc.services.get("PurpleSystemEventPort") else {
+            return;
+        };
+        let timestamp = self.now_ns();
+        let Some(destination) = self.ipc.ports.get_mut(&port) else {
+            return;
+        };
+        let mut data = vec![0; GRAPHICS_EVENT_HEADER];
+        for (offset, value) in [
+            (0, RECEIVED_SEND_RIGHT),
+            (4, GRAPHICS_EVENT_HEADER as u32),
+            (12, port),
+            (20, GRAPHICS_EVENT_ID),
+            (24, kind),
+        ] {
+            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        data[52..60].copy_from_slice(&timestamp.to_le_bytes());
+        destination.queue.push_back((data, 1, Vec::new()));
+    }
+
     fn try_receive(&mut self, msg: u32, option: u32, rcv_size: u32, name: u32) -> Option<u32> {
         // MACH_RCV_TRAILER_ELEMENTS: the null, seqno, sender (security token),
         // audit, context and MAC trailers. launchd's MIG replies are checked

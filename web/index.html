@@ -597,6 +597,13 @@ enter the root filesystem key for your own firmware. This browser remembers it a
       ? 'Preparing firmware…'
       : 'Running ' + file.name;
     if (booting) {
+      // The frame uses these codes to reach SDL. Leave physical function keys
+      // to the browser so they cannot change a switch behind its web control.
+      canvas.addEventListener('keydown', (event) => {
+        if (event.isTrusted && ['F6', 'F7', 'F8'].includes(event.code)) {
+          event.stopImmediatePropagation();
+        }
+      }, { capture: true });
       // For browsers without message-channel yields, use fast scheduling
       // after release while the guest unlocks or opens an app.
       Module.canvas.addEventListener('pointerdown', (event) => {

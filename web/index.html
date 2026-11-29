@@ -577,7 +577,8 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     if (!info) {
       return { ok: false, message: file.name + ' is not recognized as an iPhone OS IPSW.' };
     }
-    if (!info.productType || !info.productVersion || !info.build) {
+    const metadata = [info.productType, info.productVersion, info.build];
+    if (!metadata.every((value) => typeof value === 'string' && value.length)) {
       return { ok: false, message: file.name + ' is not recognized as an iPhone OS IPSW.' };
     }
     const description = info.productType + ' iOS ' + info.productVersion + ' (' + info.build + ')';

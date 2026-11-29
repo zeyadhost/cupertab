@@ -451,8 +451,16 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     }
     let info = null;
     try { info = await inspectIpsw(file); } catch (e) {}
-    if (!info?.productType || !info.productVersion || !info.build) {
+    if (!info) {
       return { ok: false, message: file.name + ' is not recognized as an iPhone OS IPSW.' };
+    }
+    if (!info.productType || !info.productVersion || !info.build) {
+      const proceed = confirm(file.name + ' contains Restore.plist, but its firmware metadata could not be read. ' +
+        'Only iPhone1,2 iOS 4.2.1 (8C148) is tested. Boot it anyway?');
+      return {
+        ok: proceed,
+        message: proceed ? 'Using unreadable firmware metadata.' : 'Boot canceled for unreadable firmware metadata.',
+      };
     }
     const description = info.productType + ' iOS ' + info.productVersion + ' (' + info.build + ')';
     const tested = info.productType === testedIpsw.productType

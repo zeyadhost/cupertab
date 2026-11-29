@@ -920,8 +920,9 @@ fn graphics_key_message(port: u32, timestamp: u64, kind: u32, character: char) -
     let utf16 = character.encode_utf16(&mut buffer);
     for offset in [84, 150] {
         message[offset..offset + 2].copy_from_slice(&(utf16.len() as u16).to_le_bytes());
-        for (field, code_unit) in message[offset + 2..].chunks_exact_mut(2).zip(utf16.iter()) {
-            field.copy_from_slice(&code_unit.to_le_bytes());
+        for (index, code_unit) in utf16.iter().enumerate() {
+            let start = offset + 2 + index * 2;
+            message[start..start + 2].copy_from_slice(&code_unit.to_le_bytes());
         }
     }
     message[218] = 1; // Hardware keyboard flag.

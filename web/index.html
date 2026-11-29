@@ -37,6 +37,9 @@
   #key-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; width: 100%; }
   #rootfs-key { width: min(42ch, 100%); box-sizing: border-box; background: #222; color: #ddd; border: 1px solid #444; border-radius: 6px;
                 padding: 6px 8px; font: 13px ui-monospace, monospace; }
+  #firmware-help { max-width: 640px; color: #aaa; font-size: 14px; text-align: center; }
+  #firmware-help a { display: inline-block; margin-bottom: 6px; background: #245f9e; color: #fff;
+                     padding: 8px 14px; border-radius: 8px; text-decoration: none; font-weight: 600; }
   label.button { background: #2a6; color: #fff; padding: 10px 18px; border-radius: 8px; cursor: pointer; }
   label.button.disabled { background: #444; cursor: default; }
   #canvas { background: #000; display: none; outline: none; }
@@ -90,6 +93,13 @@ enter the root filesystem key for your own firmware. This browser remembers it a
   <label for="rootfs-key">Root filesystem key</label>
   <input id="rootfs-key" type="text" placeholder="72 hex digits for your .ipsw" autocomplete="off"
          spellcheck="false">
+</div>
+<div id="firmware-help">
+  <a href="https://secure-appldnld.apple.com/iPhone4/061-9853.20101122.Vfgt5/iPhone1,2_4.2.1_8C148_Restore.ipsw"
+     target="_blank" rel="noopener">Download the tested iPhone 3G iOS 4.2.1 IPSW from Apple</a><br>
+  The 338 MB download stays between you and Apple; Cupertab cannot read it until you choose the file here.
+  The root filesystem key is not inside the IPSW. Look up the key for your exact device and build;
+  Cupertab does not ship or fetch keys.
 </div>
 <div id="picker">
   <label class="button disabled" id="pick-label">Loading&hellip;
@@ -285,6 +295,188 @@ enter the root filesystem key for your own firmware. This browser remembers it a
   });
   const sha256 = async (bytes) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
     (byte) => byte.toString(16).padStart(2, '0')).join('');
+  const testedIpsw = {
+    sha256: '98e5969c3baed660c9a26e94cd7ed4b3cdb7175900f448bcc2223bf885835ce0',
+    productType: 'iPhone1,2',
+    productVersion: '4.2.1',
+    build: '8C148',
+  };
+  // Incremental SHA-256 for firmware files too large to copy into one ArrayBuffer.
+  class FirmwareSha256 {
+    constructor() {
+      this.h = new Uint32Array([
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+      ]);
+      this.len = 0;
+      this.buf = new Uint8Array(64);
+      this.bufLen = 0;
+      this.w = new Uint32Array(64);
+    }
+    block(chunk) {
+      const w = this.w;
+      for (let i = 0; i < 16; i++) {
+        w[i] = chunk[i * 4] << 24 | chunk[i * 4 + 1] << 16 | chunk[i * 4 + 2] << 8 | chunk[i * 4 + 3];
+      }
+      for (let i = 16; i < 64; i++) {
+        const x = w[i - 15], y = w[i - 2];
+        const s0 = (x >>> 7 | x << 25) ^ (x >>> 18 | x << 14) ^ x >>> 3;
+        const s1 = (y >>> 17 | y << 15) ^ (y >>> 19 | y << 13) ^ y >>> 10;
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+      let [a, b, c, d, e, f, g, h] = this.h;
+      const K = FirmwareSha256.K;
+      for (let i = 0; i < 64; i++) {
+        const s1 = (e >>> 6 | e << 26) ^ (e >>> 11 | e << 21) ^ (e >>> 25 | e << 7);
+        const ch = e & f ^ ~e & g;
+        const t1 = (h + s1 + ch + K[i] + w[i]) >>> 0;
+        const s0 = (a >>> 2 | a << 30) ^ (a >>> 13 | a << 19) ^ (a >>> 22 | a << 10);
+        const maj = a & b ^ a & c ^ b & c;
+        const t2 = (s0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      const words = [a, b, c, d, e, f, g, h];
+      for (let i = 0; i < 8; i++) this.h[i] = (this.h[i] + words[i]) >>> 0;
+    }
+    update(bytes) {
+      this.len += bytes.length;
+      let at = 0;
+      if (this.bufLen) {
+        const n = Math.min(64 - this.bufLen, bytes.length);
+        this.buf.set(bytes.subarray(0, n), this.bufLen);
+        this.bufLen += n;
+        at += n;
+        if (this.bufLen === 64) {
+          this.block(this.buf);
+          this.bufLen = 0;
+        }
+      }
+      for (; at + 64 <= bytes.length; at += 64) this.block(bytes.subarray(at, at + 64));
+      if (at < bytes.length) {
+        this.buf.set(bytes.subarray(at));
+        this.bufLen = bytes.length - at;
+      }
+    }
+    hex() {
+      const len = this.len;
+      const hi = Math.floor(len / 0x20000000), lo = len << 3 >>> 0;
+      const pad = new Uint8Array(64);
+      pad[0] = 0x80;
+      const padLen = this.bufLen < 56 ? 56 - this.bufLen : 120 - this.bufLen;
+      this.update(pad.subarray(0, padLen));
+      const end = new Uint8Array(8);
+      const view = new DataView(end.buffer);
+      view.setUint32(0, hi);
+      view.setUint32(4, lo);
+      this.update(end);
+      return Array.from(this.h, (word) => word.toString(16).padStart(8, '0')).join('');
+    }
+  }
+  FirmwareSha256.K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+  async function sha256File(file, progress) {
+    const hash = new FirmwareSha256();
+    const step = 8 * 1024 * 1024;
+    for (let offset = 0; offset < file.size; offset += step) {
+      hash.update(new Uint8Array(await file.slice(offset, Math.min(file.size, offset + step)).arrayBuffer()));
+      if (progress) progress(Math.min(file.size, offset + step) / file.size);
+    }
+    return hash.hex();
+  }
+  async function zipDirectory(file) {
+    const tailStart = Math.max(0, file.size - 65557);
+    const tail = new DataView(await file.slice(tailStart).arrayBuffer());
+    for (let i = tail.byteLength - 22; i >= 0; i--) {
+      if (tail.getUint32(i, true) !== 0x06054b50) continue;
+      const count = tail.getUint16(i + 10, true);
+      const size = tail.getUint32(i + 12, true);
+      const offset = tail.getUint32(i + 16, true);
+      if (count === 0xffff || size === 0xffffffff || offset === 0xffffffff || offset + size > file.size) return null;
+      const dir = await file.slice(offset, offset + size).arrayBuffer();
+      const view = new DataView(dir);
+      const bytes = new Uint8Array(dir);
+      const entries = [];
+      for (let at = 0, n = 0; n < count; n++) {
+        if (at + 46 > dir.byteLength || view.getUint32(at, true) !== 0x02014b50) return null;
+        const flags = view.getUint16(at + 8, true);
+        const method = view.getUint16(at + 10, true);
+        const packed = view.getUint32(at + 20, true);
+        const size = view.getUint32(at + 24, true);
+        const nameLen = view.getUint16(at + 28, true);
+        const local = view.getUint32(at + 42, true);
+        const name = new TextDecoder().decode(bytes.subarray(at + 46, at + 46 + nameLen));
+        entries.push({ name, flags, method, packed, size, local });
+        at += 46 + nameLen + view.getUint16(at + 30, true) + view.getUint16(at + 32, true);
+      }
+      return entries;
+    }
+    return null;
+  }
+  async function zipEntryBytes(file, entry) {
+    if (entry.flags & 1 || entry.size > 1024 * 1024) throw new Error('Unsupported zip entry');
+    const head = new DataView(await file.slice(entry.local, entry.local + 30).arrayBuffer());
+    if (head.getUint32(0, true) !== 0x04034b50) throw new Error('Bad zip entry');
+    const start = entry.local + 30 + head.getUint16(26, true) + head.getUint16(28, true);
+    const packed = file.slice(start, start + entry.packed);
+    if (entry.method === 0) return packed.arrayBuffer();
+    if (entry.method !== 8 || !globalThis.DecompressionStream) throw new Error('Unsupported zip compression');
+    return new Response(packed.stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer();
+  }
+  async function inspectIpsw(file) {
+    const entries = await zipDirectory(file);
+    const restore = entries?.find((entry) => entry.name === 'Restore.plist');
+    if (!restore) return null;
+    const text = new TextDecoder().decode(await zipEntryBytes(file, restore));
+    const value = (key) => text.match(new RegExp('<key>' + key + '</key>\\s*<string>([^<]+)</string>'))?.[1];
+    return {
+      productType: value('ProductType'),
+      productVersion: value('ProductVersion'),
+      build: value('ProductBuildVersion'),
+    };
+  }
+  async function validateIpsw(file) {
+    let quickDigest = null;
+    try { quickDigest = await ipswDigest(file); } catch (e) {}
+    const validatedStorage = 'touchHLE-web-validated-ipsw';
+    try {
+      if (quickDigest && localStorage.getItem(validatedStorage) === quickDigest) {
+        return { ok: true, message: 'Validated iPhone 3G iOS 4.2.1 (8C148).' };
+      }
+    } catch (e) {}
+    const hash = await sha256File(file, (done) => {
+      statusEl.textContent = 'Checking ' + file.name + '… ' + Math.floor(done * 100) + '%';
+    });
+    if (hash === testedIpsw.sha256) {
+      try {
+        if (quickDigest) localStorage.setItem(validatedStorage, quickDigest);
+      } catch (e) {}
+      return { ok: true, message: 'Validated iPhone 3G iOS 4.2.1 (8C148).' };
+    }
+    let info = null;
+    try { info = await inspectIpsw(file); } catch (e) {}
+    if (!info?.productType || !info.productVersion || !info.build) {
+      return { ok: false, message: file.name + ' is not recognized as an iPhone OS IPSW.' };
+    }
+    const description = info.productType + ' iOS ' + info.productVersion + ' (' + info.build + ')';
+    const tested = info.productType === testedIpsw.productType
+      && info.productVersion === testedIpsw.productVersion && info.build === testedIpsw.build;
+    const warning = tested
+      ? description + ' does not match the tested Apple download. It may be modified or corrupted. Boot it anyway?'
+      : description + ' is not the tested iPhone1,2 iOS 4.2.1 (8C148) firmware. Boot it anyway?';
+    const proceed = confirm(warning);
+    return {
+      ok: proceed,
+      message: proceed ? 'Using unverified ' + description + '.' : 'Boot canceled for unverified ' + description + '.',
+    };
+  }
   // An IPSW is a zip file. Its central directory has the size and CRC-32 of
   // every file in it, so hashing it is much faster than hashing the IPSW.
   async function ipswDigest(ipsw) {
@@ -650,13 +842,27 @@ enter the root filesystem key for your own firmware. This browser remembers it a
       : 'Add .ipa to home screen';
   });
   ipswInput.addEventListener('change', async () => {
-    if (!ipswInput.files[0]) return;
+    const file = ipswInput.files[0];
+    if (!file) return;
     const key = enteredKey();
     if (!/^[0-9a-fA-F]{72}$/.test(key)) {
       statusEl.textContent = 'Cupertab ships no Apple decryption keys. Enter the root filesystem ' +
         'key for your own firmware (72 hex digits), then choose the .ipsw again.';
       ipswInput.value = '';
       keyInput.focus();
+      return;
+    }
+    ipswInput.disabled = true;
+    let validation;
+    try {
+      validation = await validateIpsw(file);
+    } catch (e) {
+      validation = { ok: false, message: 'Could not validate ' + file.name + '.' };
+    }
+    ipswInput.disabled = false;
+    if (!validation.ok) {
+      statusEl.textContent = validation.message;
+      ipswInput.value = '';
       return;
     }
     const installs = [];
@@ -666,7 +872,7 @@ enter the root filesystem key for your own firmware. This browser remembers it a
       Module.FS.writeFile(path, new Uint8Array(await ipa.arrayBuffer()));
       installs.push('--install-ipa=' + path);
     }
-    launch(ipswInput.files[0], '/touchHLE_ipsw',
+    launch(file, '/touchHLE_ipsw',
       (path) => ['--boot-firmware=' + path, '--rootfs-key=' + key, ...installs]);
   });
 </script>

@@ -44,11 +44,12 @@ Each page load runs one file. To run another, reload the page. Anything the app 
 
 Cupertab ships no Apple firmware and no decryption keys. To boot iOS 4 you need your own `.ipsw` and the root filesystem key for that firmware. The root filesystem image inside an IPSW is encrypted, and touchHLE can't read it without the key.
 
-1. Type the key (72 hex digits) into the "Root filesystem key" field.
-2. To put your own apps on the home screen, click "Add .ipa to home screen" and pick them.
-3. Click "Boot iOS 4 .ipsw" and pick the IPSW.
+1. Use the page's Apple download link for the tested iPhone 3G firmware, or supply your own IPSW.
+2. Type the key (72 hex digits) into the "Root filesystem key" field. The key is not stored inside the IPSW; Cupertab does not ship or fetch it.
+3. To put your own apps on the home screen, click "Add .ipa to home screen" and pick them.
+4. Click "Boot iOS 4 .ipsw" and pick the IPSW.
 
-If the key isn't 72 hex digits, the page won't start. If it's the wrong key for that firmware, the boot stops with an error. The native build takes the key as `--rootfs-key=KEY`.
+The page checks the selected firmware's hash, device and build before booting. The tested Apple download is accepted automatically; modified or untested firmware asks for confirmation first. If the key isn't 72 hex digits, the page won't start. If it's the wrong key for that firmware, the boot stops with an error. The native build takes the key as `--rootfs-key=KEY`.
 
 The only firmware tested so far is iOS 4.2.1 for the iPhone 3G (iPhone1,2, build 8C148). It boots to the lock screen, you unlock it by dragging the slider with the mouse, and apps open from the home screen. Calculator, for example, opens from the Utilities folder.
 

@@ -156,6 +156,8 @@ pub struct Kernel {
     pub pid: u32,
     parked: std::collections::HashMap<u32, Parked>,
     test_input: Vec<(u64, testinput::Action)>,
+    /// The GraphicsServices receive port and PID of the active guest.
+    graphics_input_target: Option<(u32, u32)>,
 }
 
 impl Kernel {
@@ -229,6 +231,7 @@ impl Kernel {
             pid: 1,
             parked: Default::default(),
             test_input: testinput::parse(),
+            graphics_input_target: None,
         })
     }
 
@@ -747,6 +750,7 @@ impl Kernel {
             .and_then(|i| self.iokit.surfaces.get(i as usize))
             .map_or((320, 480), |s| (s.width, s.height));
         let mut touches = Vec::new();
+        let mut text = Vec::new();
         let mut home = false;
         while let Some(event) = window.pop_event() {
             use crate::window::Event;
@@ -759,6 +763,10 @@ impl Kernel {
                 Event::TouchesDown(map) => (TouchPhase::Down, map),
                 Event::TouchesMove(map) => (TouchPhase::Move, map),
                 Event::TouchesUp(map) => (TouchPhase::Up, map),
+                Event::TextInput(event) => {
+                    text.push(event);
+                    continue;
+                }
                 Event::HomeButton => {
                     home = true;
                     continue;
@@ -787,9 +795,14 @@ impl Kernel {
             self.hid_touch(phase, pos);
         }
         if home {
+            self.graphics_input_target = None;
             // The Home button is the Consumer page's Menu usage.
             self.hid_button(0x0c, 0x40, true);
             self.hid_button(0x0c, 0x40, false);
+        } else {
+            for event in text {
+                self.graphics_text_input(event);
+            }
         }
         let Some(window) = self.window.as_mut() else {
             return;
@@ -1133,12 +1146,18 @@ pub fn boot_firmware(
         }
     }
     if !headless {
-        kernel.window = Some(Box::new(crate::window::Window::new(
+        #[cfg(target_os = "emscripten")]
+        sdl2::hint::set("SDL_EMSCRIPTEN_KEYBOARD_ELEMENT", "#canvas");
+        let window = crate::window::Window::new(
             "touchHLE (iPhone OS firmware)",
             None,
             None,
             &crate::options::Options::default(),
-        )));
+        );
+        // On mobile this opens the host's on-screen keyboard at boot.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        window.start_text_input();
+        kernel.window = Some(Box::new(window));
     }
     let status = kernel.run()?;
     log!("xnu: process exited with status {status}");

@@ -766,6 +766,39 @@ impl Kernel {
         Some(KERN_SUCCESS)
     }
 
+    pub(super) fn graphics_text_input(&mut self, event: crate::window::TextInputEvent) {
+        use crate::window::TextInputEvent;
+
+        let Some((port, pid)) = self.graphics_input_target else {
+            return;
+        };
+        if self.iokit.presented_surface == 0
+            || !self.threads.iter().any(|t| t.pid == pid && !t.exited)
+        {
+            return;
+        }
+        let timestamp = self.now_ns();
+        let Some(destination) = self.ipc.ports.get_mut(&port) else {
+            return;
+        };
+
+        let mut type_character = |character| {
+            for kind in [10, 11] {
+                let message = graphics_key_message(port, timestamp, kind, character);
+                destination.queue.push_back((message, 1, Vec::new()));
+            }
+        };
+        match event {
+            TextInputEvent::Text(text) => {
+                for character in text.chars().filter(|ch| !ch.is_control()) {
+                    type_character(character);
+                }
+            }
+            TextInputEvent::Backspace => type_character('\u{8}'),
+            TextInputEvent::Return => type_character('\r'),
+        }
+    }
+
     fn try_receive(&mut self, msg: u32, option: u32, rcv_size: u32, name: u32) -> Option<u32> {
         // MACH_RCV_TRAILER_ELEMENTS: the null, seqno, sender (security token),
         // audit, context and MAC trailers. launchd's MIG replies are checked
@@ -830,11 +863,70 @@ impl Kernel {
                 // msgh_local_port of the received message is the port it came
                 // on
                 write_u32(&mut self.mem, msg + 12, n);
+                if sender == 1 {
+                    // Follow the GraphicsServices port that receives
+                    // SpringBoard's touch and lifecycle events.
+                    match graphics_event_kind(&m) {
+                        Some(2003 | 2004 | 3001) => {
+                            self.graphics_input_target = Some((n, self.pid));
+                        }
+                        Some(2005 | 2007 | 2008 | 2009)
+                            if self.graphics_input_target == Some((n, self.pid)) =>
+                        {
+                            self.graphics_input_target = None;
+                        }
+                        _ => {}
+                    }
+                }
                 return Some(KERN_SUCCESS);
             }
         }
         None
     }
+}
+
+// GraphicsServices on iOS 4.2.1 sends message 123 with a 52-byte
+// GSEventRecord before any event-specific data.
+const GRAPHICS_EVENT_ID: u32 = 123;
+const GRAPHICS_EVENT_HEADER: usize = 24 + 52;
+const RECEIVED_SEND_RIGHT: u32 = MACH_MSG_TYPE_PORT_SEND << 8;
+
+fn graphics_event_kind(message: &[u8]) -> Option<u32> {
+    (message.len() >= GRAPHICS_EVENT_HEADER
+        && le(message, 0) == RECEIVED_SEND_RIGHT
+        && le(message, 20) == GRAPHICS_EVENT_ID)
+        .then(|| le(message, 24))
+}
+
+/// A hardware key record carries UTF-16 character and unmodified-character
+/// fields, each with a length followed by space for 32 code units.
+fn graphics_key_message(port: u32, timestamp: u64, kind: u32, character: char) -> Vec<u8> {
+    const KEY_INFO_SIZE: u32 = 144;
+    const SIZE: usize = GRAPHICS_EVENT_HEADER + KEY_INFO_SIZE as usize;
+    let mut message = vec![0u8; SIZE];
+    for (offset, value) in [
+        (0, RECEIVED_SEND_RIGHT),
+        (4, SIZE as u32),
+        (12, port),
+        (20, GRAPHICS_EVENT_ID),
+        (24, kind),
+        (72, KEY_INFO_SIZE),
+    ] {
+        message[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    message[52..60].copy_from_slice(&timestamp.to_le_bytes());
+
+    let mut buffer = [0; 2];
+    let utf16 = character.encode_utf16(&mut buffer);
+    for offset in [84, 150] {
+        message[offset..offset + 2].copy_from_slice(&(utf16.len() as u16).to_le_bytes());
+        for (index, code_unit) in utf16.iter().enumerate() {
+            let start = offset + 2 + index * 2;
+            message[start..start + 2].copy_from_slice(&code_unit.to_le_bytes());
+        }
+    }
+    message[218] = 1; // Hardware keyboard flag.
+    message
 }
 
 fn media_server_reply(msg: &[u8], system_sound_port: u32) -> Vec<u8> {
@@ -1287,6 +1379,22 @@ pub fn bsd_extra(k: &mut Kernel, num: u32) -> Option<Ret> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_key_message_encodes_utf16_and_targets_the_receive_port() {
+        let message = graphics_key_message(0x503, 0x0012_3456_789a_bcde, 11, '𝄞');
+        assert_eq!(graphics_event_kind(&message), Some(11));
+        assert_eq!(graphics_event_kind(&message[..75]), None);
+        assert_eq!(message.len(), 220);
+        assert_eq!(le(&message, 4), 220);
+        assert_eq!(le(&message, 8), 0);
+        assert_eq!(le(&message, 12), 0x503);
+        assert_eq!(&message[52..60], &0x0012_3456_789a_bcdeu64.to_le_bytes());
+        assert_eq!(le(&message, 72), 144);
+        assert_eq!(&message[84..90], &[2, 0, 0x34, 0xd8, 0x1e, 0xdd]);
+        assert_eq!(&message[150..156], &message[84..90]);
+        assert_eq!(&message[218..], &[1, 0]);
+    }
 
     #[test]
     fn media_server_only_resolves_system_sound() {

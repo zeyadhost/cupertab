@@ -855,6 +855,7 @@ fn restore(fw: Firmware, overlay: &Path, b: &[u8]) -> Result<Kernel, Box<Firmwar
         pid,
         parked: procs.into_iter().collect(),
         test_input: Vec::new(),
+        graphics_input_target: None,
     })
 }
 

@@ -889,6 +889,12 @@ fn run_mbx_commands(k: &mut Kernel, start: u32, len: u32) {
                 mbx_fill(&mut k.mem, s, w[12], corner(w[13]), corner(w[14]));
             }
         }
+        // Opaque solid quads clear the area exposed as a folder moves.
+        if w.len() >= 24 && w[0] == 7 && w[1] == 0x70 {
+            if let Some(dst) = mbx_surface(k, w[4]) {
+                mbx_draw_solid_quad(&mut k.mem, dst, &w);
+            }
+        }
         // Copy, raster op 0xCC: source and destination surface IDs, the
         // source origin (x in bits 14-23, y below) and destination corners.
         // Packets with blend state (0x48 bytes) carry two more words before
@@ -926,6 +932,26 @@ fn run_mbx_commands(k: &mut Kernel, start: u32, len: u32) {
         }
         at += 4 + n;
     }
+}
+
+/// Fill an opaque axis-aligned quad within its packed scissor rectangle.
+fn mbx_draw_solid_quad(mem: &mut Mem, dst: MbxSurface, w: &[u32]) {
+    if w[23] >> 24 != 0xff {
+        return;
+    }
+    let point = |i| (f32::from_bits(w[i]), f32::from_bits(w[i + 1]));
+    let (a, b, c, d) = (point(15), point(17), point(19), point(21));
+    let aligned = (a.0 == b.0 && a.1 == c.1 && d.0 == c.0 && d.1 == b.1)
+        || (a.0 == c.0 && a.1 == b.1 && d.0 == b.0 && d.1 == c.1);
+    if !aligned || [a.0, a.1, d.0, d.1].iter().any(|v| !v.is_finite()) {
+        return;
+    }
+    let edge = |v: f32| (v - 0.5).ceil() as u32;
+    let x0 = edge(a.0.min(d.0)).max(w[13] & 0xffff);
+    let y0 = edge(a.1.min(d.1)).max(w[14] & 0xffff);
+    let x1 = edge(a.0.max(d.0)).min(w[13] >> 16);
+    let y1 = edge(a.1.max(d.1)).min(w[14] >> 16);
+    mbx_fill(mem, dst, w[23], (x0, y0), (x1, y1));
 }
 
 /// Textured quad, blended source-over (premultiplied) into the destination:
@@ -1607,6 +1633,39 @@ mod tests {
 
     const ARENA: u32 = 0x1000_0000;
     const ARENA_SIZE: u32 = 1 << 20;
+
+    #[test]
+    fn mbx_solid_quad_clears_only_the_scissored_rectangle() {
+        let mut mem = Mem::new();
+        let dst = (ARENA, 16, 4, 4);
+        let mut packet = [0; 24];
+        packet[13] = (3 << 16) | 1;
+        packet[14] = (4 << 16) | 1;
+        for (slot, coord) in packet[15..23]
+            .iter_mut()
+            .zip([0.0_f32, 4.0, 0.0, 2.0, 4.0, 4.0, 4.0, 2.0])
+        {
+            *slot = coord.to_bits();
+        }
+        packet[23] = 0xff00_0000;
+        let background = 0xff55_66aa;
+        for pixel in 0..16 {
+            write_u32(&mut mem, ARENA + pixel * 4, background);
+        }
+
+        mbx_draw_solid_quad(&mut mem, dst, &packet);
+
+        for y in 0..4 {
+            for x in 0..4 {
+                let expected = if (1..3).contains(&x) && y >= 2 {
+                    packet[23]
+                } else {
+                    background
+                };
+                assert_eq!(read_u32(&mem, ARENA + (y * 4 + x) * 4), expected);
+            }
+        }
+    }
 
     /// Fresh surfaces with random pixels, packed into the arena from `at`.
     fn surface(rng: &mut Rng, mem: &mut Mem, at: &mut u32, max: u32) -> MbxSurface {

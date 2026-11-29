@@ -141,6 +141,8 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
             }
             // Apps have no Home button handling; the firmware boot does.
             Event::HomeButton => {}
+            #[cfg(target_os = "emscripten")]
+            Event::FirmwareButton(_) => {}
             Event::EnterDebugger => {
                 if env.is_debugging_enabled() {
                     log!("Handling EnterDebugger event: entering debugger.");

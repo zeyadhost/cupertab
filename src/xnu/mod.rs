@@ -752,6 +752,8 @@ impl Kernel {
         let mut touches = Vec::new();
         let mut text = Vec::new();
         let mut home = false;
+        #[cfg(target_os = "emscripten")]
+        let mut buttons = Vec::new();
         while let Some(event) = window.pop_event() {
             use crate::window::Event;
             use iokit::TouchPhase;
@@ -769,6 +771,11 @@ impl Kernel {
                 }
                 Event::HomeButton => {
                     home = true;
+                    continue;
+                }
+                #[cfg(target_os = "emscripten")]
+                Event::FirmwareButton(button) => {
+                    buttons.push(button);
                     continue;
                 }
                 _ => continue,
@@ -802,6 +809,19 @@ impl Kernel {
         } else {
             for event in text {
                 self.graphics_text_input(event);
+            }
+        }
+        #[cfg(target_os = "emscripten")]
+        for button in buttons {
+            use crate::window::FirmwareButton;
+            match button {
+                FirmwareButton::Sleep => {
+                    self.hid_button(0x0c, 0x30, true);
+                    self.hid_button(0x0c, 0x30, false);
+                }
+                FirmwareButton::Silent(silent) => {
+                    self.graphics_silent_switch(silent);
+                }
             }
         }
         let Some(window) = self.window.as_mut() else {

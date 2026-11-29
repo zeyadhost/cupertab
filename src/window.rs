@@ -166,6 +166,16 @@ pub enum Event {
     TextInput(TextInputEvent),
     /// The Home key was pressed, for the device's Home button.
     HomeButton,
+    /// A button on the browser's firmware device frame.
+    #[cfg(target_os = "emscripten")]
+    FirmwareButton(FirmwareButton),
+}
+
+#[cfg(target_os = "emscripten")]
+#[derive(Debug)]
+pub enum FirmwareButton {
+    Sleep,
+    Silent(bool),
 }
 
 pub enum BatteryState {
@@ -896,6 +906,26 @@ impl Window {
                     repeat: false,
                     ..
                 } => Event::HomeButton,
+                #[cfg(target_os = "emscripten")]
+                E::KeyDown {
+                    keycode: Some(key),
+                    repeat: false,
+                    ..
+                } if matches!(
+                    key,
+                    sdl2::keyboard::Keycode::F6
+                        | sdl2::keyboard::Keycode::F7
+                        | sdl2::keyboard::Keycode::F8
+                ) =>
+                {
+                    use sdl2::keyboard::Keycode;
+                    Event::FirmwareButton(match key {
+                        Keycode::F6 => FirmwareButton::Silent(false),
+                        Keycode::F7 => FirmwareButton::Silent(true),
+                        Keycode::F8 => FirmwareButton::Sleep,
+                        _ => unreachable!(),
+                    })
+                }
                 E::KeyDown {
                     keycode: Some(sdl2::keyboard::Keycode::Backspace),
                     ..

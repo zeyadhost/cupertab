@@ -852,22 +852,22 @@ fn mbx_method(k: &mut Kernel, selector: u32, scalars: &[u64]) -> Option<(Vec<u64
     })
 }
 
-/// A 32-bit surface as MBX2D draws it: address, bytes per row, width and
-/// height.
+/// An MBX2D surface: address, bytes per row, width, and height.
 type MbxSurface = (u32, u32, u32, u32);
 
-fn mbx_surface(k: &Kernel, id: u32) -> Option<MbxSurface> {
+fn mbx_surface_info(k: &Kernel, id: u32) -> Option<&Surface> {
     id.checked_sub(1)
         .and_then(|i| k.iokit.surfaces.get(i as usize))
+}
+
+fn mbx_surface(k: &Kernel, id: u32) -> Option<MbxSurface> {
+    mbx_surface_info(k, id)
         .filter(|s| s.bytes_per_element == 4)
         .map(|s| (s.addr, s.bytes_per_row, s.width, s.height))
 }
 
 /// Runs the 2D packets MBX2D wrote: each is a byte length followed by that
-/// many bytes. Only solid fills (raster op 0xF0, pattern copy) are drawn so
-/// far; their words are the packet type 4, flags, the destination surface,
-/// addresses, the format, the raster op, the ARGB color and the corners as
-/// `x << 16 | y`.
+/// many bytes.
 fn run_mbx_commands(k: &mut Kernel, start: u32, len: u32) {
     let mut at = start;
     let end = start + len;
@@ -895,12 +895,26 @@ fn run_mbx_commands(k: &mut Kernel, start: u32, len: u32) {
         // the raster op, whose bit 17 enables premultiplied source-over.
         let rop_at = if w.get(1) == Some(&0x48) { 14 } else { 12 };
         if w.len() >= rop_at + 4 && w[0] == 5 && w[rop_at] & 0xff == 0xcc {
-            if let (Some(src), Some(dst)) = (mbx_surface(k, w[4]), mbx_surface(k, w[5])) {
-                let corner = |v: u32| (v >> 16, v & 0xffff);
-                let src_origin = ((w[10] >> 14) & 0x3ff, w[10] & 0x3fff);
-                let blend = w[rop_at] & 0x20000 != 0;
-                let (c0, c1) = (corner(w[rop_at + 2]), corner(w[rop_at + 3]));
-                mbx_copy(&mut k.mem, src, dst, src_origin, c0, c1, blend);
+            let corner = |v: u32| (v >> 16, v & 0xffff);
+            let src_origin = ((w[10] >> 14) & 0x3ff, w[10] & 0x3fff);
+            let blend = w[rop_at] & 0x20000 != 0;
+            let (c0, c1) = (corner(w[rop_at + 2]), corner(w[rop_at + 3]));
+            if let Some(dst) = mbx_surface(k, w[5]) {
+                if let Some(src) = mbx_surface(k, w[4]) {
+                    mbx_copy(&mut k.mem, src, dst, src_origin, c0, c1, blend);
+                } else if let (Some(src), Some(_)) = (
+                    mbx_surface_info(k, w[4]).filter(|s| {
+                        s.bytes_per_element == 2
+                            && s.pixel_format == u32::from_be_bytes(*b"L555")
+                            && s.pid == k.pid
+                    }),
+                    mbx_surface_info(k, w[5]).filter(|s| s.pid == k.pid),
+                ) {
+                    // The conversion reads and writes the submitting task's
+                    // address space, so both surface addresses must be local.
+                    let src = (src.addr, src.bytes_per_row, src.width, src.height);
+                    mbx_copy_rgb555(&mut k.mem, src, dst, src_origin, c0, c1);
+                }
             }
         }
         // Textured quads: type 9, and type 8 with the same layout up to the
@@ -1114,6 +1128,43 @@ fn mbx_copy(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Copy an opaque little-endian RGB555 image into a BGRA surface.
+fn mbx_copy_rgb555(
+    mem: &mut Mem,
+    src: MbxSurface,
+    dst: MbxSurface,
+    (sx, sy): (u32, u32),
+    (x0, y0): (u32, u32),
+    (x1, y1): (u32, u32),
+) {
+    let src_width = src.2.min(src.1 / 2);
+    let dst_width = dst.2.min(dst.1 / 4);
+    let x1 = x1.min(dst_width).min(x0 + src_width.saturating_sub(sx));
+    let y1 = y1.min(dst.3).min(y0 + src.3.saturating_sub(sy));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let width = x1 - x0;
+    let mut pixels = Vec::with_capacity(width as usize * (y1 - y0) as usize * 2);
+    // Read the source first, since two surfaces can wrap the same memory.
+    for y in sy..sy + y1 - y0 {
+        let at = Ptr::<u8, false>::from_bits(src.0 + y * src.1 + sx * 2);
+        pixels.extend_from_slice(mem.bytes_at(at, width * 2));
+    }
+    for (y, row) in (y0..y1).zip(pixels.chunks_exact((width * 2) as usize)) {
+        let at = Ptr::<u8, true>::from_bits(dst.0 + y * dst.1 + x0 * 4);
+        let output = mem.bytes_at_mut(at, width * 4).as_chunks_mut::<4>().0;
+        for (pixel, &packed) in output.iter_mut().zip(row.as_chunks::<2>().0) {
+            let value = u16::from_le_bytes(packed);
+            let expand = |shift| {
+                let channel = ((value >> shift) & 31u16) as u8;
+                (channel << 3) | (channel >> 2)
+            };
+            *pixel = [expand(0), expand(5), expand(10), 255];
         }
     }
 }
@@ -1781,6 +1832,36 @@ mod tests {
                 "row {y}"
             );
         }
+    }
+
+    #[test]
+    fn mbx_rgb555_copy_converts_clipped_rows_with_padding() {
+        let mut mem = Mem::new();
+        let src = (ARENA, 8, 3, 3);
+        let dst = (ARENA + 0x100, 16, 3, 3);
+        let words = [0u16, 0, 0, 0, 0, 0x7c00, 0x03e0, 0, 0, 0x001f, 0xffff, 0];
+        let packed: Vec<_> = words.into_iter().flat_map(u16::to_le_bytes).collect();
+        write_bytes(&mut mem, src.0, &packed);
+        write_bytes(&mut mem, dst.0, &[0x33; 48]);
+
+        mbx_copy_rgb555(&mut mem, src, dst, (1, 1), (1, 0), (5, 3));
+
+        let mut expected = [0x33; 48];
+        expected[4..12].copy_from_slice(&[0, 0, 255, 255, 0, 255, 0, 255]);
+        expected[20..28].copy_from_slice(&[255, 0, 0, 255, 255, 255, 255, 255]);
+        assert_eq!(read_bytes(&mem, dst.0, 48), expected);
+    }
+
+    #[test]
+    fn mbx_rgb555_copy_preserves_source_rows_when_surfaces_overlap() {
+        let mut mem = Mem::new();
+        let src = (ARENA, 2, 1, 2);
+        let dst = (ARENA, 4, 1, 2);
+        write_bytes(&mut mem, ARENA, &[0x00, 0x7c, 0x1f, 0x00]);
+
+        mbx_copy_rgb555(&mut mem, src, dst, (0, 0), (0, 0), (1, 2));
+
+        assert_eq!(read_bytes(&mem, ARENA, 8), [0, 0, 255, 255, 255, 0, 0, 255]);
     }
 
     #[test]

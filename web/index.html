@@ -443,21 +443,10 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     };
   }
   async function validateIpsw(file) {
-    let quickDigest = null;
-    try { quickDigest = await ipswDigest(file); } catch (e) {}
-    const validatedStorage = 'touchHLE-web-validated-ipsw';
-    try {
-      if (quickDigest && localStorage.getItem(validatedStorage) === quickDigest) {
-        return { ok: true, message: 'Validated iPhone 3G iOS 4.2.1 (8C148).' };
-      }
-    } catch (e) {}
     const hash = await sha256File(file, (done) => {
       statusEl.textContent = 'Checking ' + file.name + '… ' + Math.floor(done * 100) + '%';
     });
     if (hash === testedIpsw.sha256) {
-      try {
-        if (quickDigest) localStorage.setItem(validatedStorage, quickDigest);
-      } catch (e) {}
       return { ok: true, message: 'Validated iPhone 3G iOS 4.2.1 (8C148).' };
     }
     let info = null;

@@ -546,7 +546,13 @@ enter the root filesystem key for your own firmware. This browser remembers it a
       root = parseBinaryPlist(bytes);
     } else {
       const text = new TextDecoder().decode(bytes);
-      const value = (key) => text.match(new RegExp('<key>' + key + '</key>\\s*<string>([^<]+)</string>'))?.[1];
+      const doc = new DOMParser().parseFromString(text, 'application/xml');
+      if (doc.querySelector('parsererror')) throw new Error('Bad XML plist');
+      const keys = Array.from(doc.getElementsByTagName('key'));
+      const value = (key) => {
+        const element = keys.find((candidate) => candidate.textContent === key)?.nextElementSibling;
+        return element?.tagName === 'string' ? element.textContent : undefined;
+      };
       root = {
         ProductType: value('ProductType'),
         ProductVersion: value('ProductVersion'),

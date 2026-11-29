@@ -864,9 +864,8 @@ impl Kernel {
                 // on
                 write_u32(&mut self.mem, msg + 12, n);
                 if sender == 1 {
-                    // SpringBoard sends touch and lifecycle events to the active
-                    // GraphicsServices port. Track the receiver so text follows
-                    // guest focus and stops when that process exits.
+                    // Follow the GraphicsServices port that receives
+                    // SpringBoard's touch and lifecycle events.
                     match graphics_event_kind(&m) {
                         Some(2003 | 2004 | 3001) => {
                             self.graphics_input_target = Some((n, self.pid));

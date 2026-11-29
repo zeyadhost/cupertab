@@ -1154,6 +1154,8 @@ pub fn boot_firmware(
             None,
             &crate::options::Options::default(),
         );
+        // On mobile this opens the host's on-screen keyboard at boot.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         window.start_text_input();
         kernel.window = Some(Box::new(window));
     }

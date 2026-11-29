@@ -457,10 +457,31 @@ enter the root filesystem key for your own firmware. This browser remembers it a
         length = lengthObject;
         at = after;
       }
+      if (type === 0) {
+        if (length === 0) return [null, at];
+        if (length === 8) return [false, at];
+        if (length === 9) return [true, at];
+        if (length === 15) return [null, at];
+        throw new Error('Bad binary plist value');
+      }
       if (type === 1) {
         const size = 1 << length;
         if (size > 8 || at + size > end - 32) throw new Error('Bad binary plist integer');
         return [uint(at, size), at + size];
+      }
+      if (type === 2) {
+        const size = 1 << length;
+        if ((size !== 4 && size !== 8) || at + size > end - 32) throw new Error('Bad binary plist real');
+        const view = new DataView(bytes.buffer, bytes.byteOffset + at, size);
+        return [size === 4 ? view.getFloat32(0) : view.getFloat64(0), at + size];
+      }
+      if (type === 3) {
+        if (at + 8 > end - 32) throw new Error('Bad binary plist date');
+        return [null, at + 8];
+      }
+      if (type === 4) {
+        if (at + length > end - 32) throw new Error('Bad binary plist data');
+        return [null, at + length];
       }
       if (type === 5) {
         if (at + length > end - 32) throw new Error('Bad binary plist string');
@@ -471,6 +492,11 @@ enter the root filesystem key for your own firmware. This browser remembers it a
         const chars = new Uint16Array(length);
         for (let i = 0; i < length; i++) chars[i] = bytes[at + i * 2] << 8 | bytes[at + i * 2 + 1];
         return [String.fromCharCode(...chars), at + length * 2];
+      }
+      if (type === 8) {
+        const size = length + 1;
+        if (size > 8 || at + size > end - 32) throw new Error('Bad binary plist uid');
+        return [uint(at, size), at + size];
       }
       if (type === 10) {
         if (at + length * refSize > end - 32) throw new Error('Bad binary plist array');

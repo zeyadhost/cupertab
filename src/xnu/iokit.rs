@@ -855,9 +855,13 @@ fn mbx_method(k: &mut Kernel, selector: u32, scalars: &[u64]) -> Option<(Vec<u64
 /// An MBX2D surface: address, bytes per row, width, and height.
 type MbxSurface = (u32, u32, u32, u32);
 
-fn mbx_surface(k: &Kernel, id: u32) -> Option<MbxSurface> {
+fn mbx_surface_info(k: &Kernel, id: u32) -> Option<&Surface> {
     id.checked_sub(1)
         .and_then(|i| k.iokit.surfaces.get(i as usize))
+}
+
+fn mbx_surface(k: &Kernel, id: u32) -> Option<MbxSurface> {
+    mbx_surface_info(k, id)
         .filter(|s| s.bytes_per_element == 4)
         .map(|s| (s.addr, s.bytes_per_row, s.width, s.height))
 }
@@ -898,15 +902,16 @@ fn run_mbx_commands(k: &mut Kernel, start: u32, len: u32) {
             if let Some(dst) = mbx_surface(k, w[5]) {
                 if let Some(src) = mbx_surface(k, w[4]) {
                     mbx_copy(&mut k.mem, src, dst, src_origin, c0, c1, blend);
-                } else if let Some(src) = w[4]
-                    .checked_sub(1)
-                    .and_then(|id| k.iokit.surfaces.get(id as usize))
-                    .filter(|s| {
+                } else if let (Some(src), Some(_)) = (
+                    mbx_surface_info(k, w[4]).filter(|s| {
                         s.bytes_per_element == 2
                             && s.pixel_format == u32::from_be_bytes(*b"L555")
                             && s.pid == k.pid
-                    })
-                {
+                    }),
+                    mbx_surface_info(k, w[5]).filter(|s| s.pid == k.pid),
+                ) {
+                    // The conversion reads and writes the submitting task's
+                    // address space, so both surface addresses must be local.
                     let src = (src.addr, src.bytes_per_row, src.width, src.height);
                     mbx_copy_rgb555(&mut k.mem, src, dst, src_origin, c0, c1);
                 }
@@ -1845,6 +1850,18 @@ mod tests {
         expected[4..12].copy_from_slice(&[0, 0, 255, 255, 0, 255, 0, 255]);
         expected[20..28].copy_from_slice(&[255, 0, 0, 255, 255, 255, 255, 255]);
         assert_eq!(read_bytes(&mem, dst.0, 48), expected);
+    }
+
+    #[test]
+    fn mbx_rgb555_copy_preserves_source_rows_when_surfaces_overlap() {
+        let mut mem = Mem::new();
+        let src = (ARENA, 2, 1, 2);
+        let dst = (ARENA, 4, 1, 2);
+        write_bytes(&mut mem, ARENA, &[0x00, 0x7c, 0x1f, 0x00]);
+
+        mbx_copy_rgb555(&mut mem, src, dst, (0, 0), (0, 0), (1, 2));
+
+        assert_eq!(read_bytes(&mem, ARENA, 8), [0, 0, 255, 255, 255, 0, 0, 255]);
     }
 
     #[test]

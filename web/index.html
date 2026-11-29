@@ -430,16 +430,96 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     if (entry.method !== 8 || !globalThis.DecompressionStream) throw new Error('Unsupported zip compression');
     return new Response(packed.stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer();
   }
+  function parseBinaryPlist(bytes) {
+    const text = new TextDecoder();
+    const end = bytes.length;
+    const uint = (at, size) => {
+      let value = 0;
+      for (let i = 0; i < size; i++) value = value * 256 + bytes[at + i];
+      return value;
+    };
+    if (end < 40 || text.decode(bytes.subarray(0, 8)) !== 'bplist00') throw new Error('Bad binary plist');
+    const offsetSize = bytes[end - 26], refSize = bytes[end - 25];
+    const count = uint(end - 24, 8), top = uint(end - 16, 8), offsetTable = uint(end - 8, 8);
+    if (!offsetSize || !refSize || count > 100000 || top >= count || offsetTable + count * offsetSize > end - 32) {
+      throw new Error('Bad binary plist');
+    }
+    const offsets = [];
+    for (let i = 0; i < count; i++) offsets.push(uint(offsetTable + i * offsetSize, offsetSize));
+    const objectAt = (at, depth) => {
+      if (depth > 20 || at >= end - 32) throw new Error('Bad binary plist object');
+      const marker = bytes[at++];
+      const type = marker >> 4;
+      let length = marker & 15;
+      if ((type === 4 || type === 5 || type === 6 || type === 10 || type === 13) && length === 15) {
+        const [lengthObject, after] = objectAt(at, depth + 1);
+        if (!Number.isSafeInteger(lengthObject) || lengthObject < 0 || lengthObject > end) throw new Error('Bad binary plist length');
+        length = lengthObject;
+        at = after;
+      }
+      if (type === 1) {
+        const size = 1 << length;
+        if (size > 8 || at + size > end - 32) throw new Error('Bad binary plist integer');
+        return [uint(at, size), at + size];
+      }
+      if (type === 5) {
+        if (at + length > end - 32) throw new Error('Bad binary plist string');
+        return [text.decode(bytes.subarray(at, at + length)), at + length];
+      }
+      if (type === 6) {
+        if (at + length * 2 > end - 32) throw new Error('Bad binary plist string');
+        const chars = new Uint16Array(length);
+        for (let i = 0; i < length; i++) chars[i] = bytes[at + i * 2] << 8 | bytes[at + i * 2 + 1];
+        return [String.fromCharCode(...chars), at + length * 2];
+      }
+      if (type === 10) {
+        if (at + length * refSize > end - 32) throw new Error('Bad binary plist array');
+        const value = [];
+        for (let i = 0; i < length; i++) value.push(object(uint(at + i * refSize, refSize), depth + 1));
+        return [value, at + length * refSize];
+      }
+      if (type === 13) {
+        const refsAt = at;
+        if (at + length * 2 * refSize > end - 32) throw new Error('Bad binary plist dictionary');
+        const value = {};
+        for (let i = 0; i < length; i++) {
+          const keyRef = uint(refsAt + i * refSize, refSize);
+          const valueRef = uint(refsAt + (length + i) * refSize, refSize);
+          const key = object(keyRef, depth + 1);
+          if (typeof key !== 'string') throw new Error('Bad binary plist dictionary key');
+          value[key] = object(valueRef, depth + 1);
+        }
+        return [value, at + length * 2 * refSize];
+      }
+      throw new Error('Unsupported binary plist object');
+    };
+    const object = (ref, depth) => {
+      if (ref >= count) throw new Error('Bad binary plist reference');
+      return objectAt(offsets[ref], depth)[0];
+    };
+    return object(top, 0);
+  }
   async function inspectIpsw(file) {
     const entries = await zipDirectory(file);
     const restore = entries?.find((entry) => entry.name === 'Restore.plist');
     if (!restore) return null;
-    const text = new TextDecoder().decode(await zipEntryBytes(file, restore));
-    const value = (key) => text.match(new RegExp('<key>' + key + '</key>\\s*<string>([^<]+)</string>'))?.[1];
+    const bytes = new Uint8Array(await zipEntryBytes(file, restore));
+    let root;
+    if (new TextDecoder().decode(bytes.subarray(0, 8)) === 'bplist00') {
+      root = parseBinaryPlist(bytes);
+    } else {
+      const text = new TextDecoder().decode(bytes);
+      const value = (key) => text.match(new RegExp('<key>' + key + '</key>\\s*<string>([^<]+)</string>'))?.[1];
+      root = {
+        ProductType: value('ProductType'),
+        ProductVersion: value('ProductVersion'),
+        ProductBuildVersion: value('ProductBuildVersion'),
+      };
+    }
     return {
-      productType: value('ProductType'),
-      productVersion: value('ProductVersion'),
-      build: value('ProductBuildVersion'),
+      productType: root.ProductType,
+      productVersion: root.ProductVersion,
+      build: root.ProductBuildVersion,
     };
   }
   async function validateIpsw(file) {
@@ -455,12 +535,7 @@ enter the root filesystem key for your own firmware. This browser remembers it a
       return { ok: false, message: file.name + ' is not recognized as an iPhone OS IPSW.' };
     }
     if (!info.productType || !info.productVersion || !info.build) {
-      const proceed = confirm(file.name + ' contains Restore.plist, but its firmware metadata could not be read. ' +
-        'Only iPhone1,2 iOS 4.2.1 (8C148) is tested. Boot it anyway?');
-      return {
-        ok: proceed,
-        message: proceed ? 'Using unreadable firmware metadata.' : 'Boot canceled for unreadable firmware metadata.',
-      };
+      return { ok: false, message: file.name + ' is not recognized as an iPhone OS IPSW.' };
     }
     const description = info.productType + ' iOS ' + info.productVersion + ' (' + info.build + ')';
     const tested = info.productType === testedIpsw.productType

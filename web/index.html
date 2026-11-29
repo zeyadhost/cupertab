@@ -600,7 +600,10 @@ enter the root filesystem key for your own firmware. This browser remembers it a
       // For browsers without message-channel yields, use fast scheduling
       // after release while the guest unlocks or opens an app.
       Module.canvas.addEventListener('pointerdown', (event) => {
-        if (event.isPrimary) Module['touchHLEFastUntil'] = 0;
+        if (event.isPrimary) {
+          canvas.focus({ preventScroll: true });
+          Module['touchHLEFastUntil'] = 0;
+        }
       });
       Module.canvas.addEventListener('pointerup', (event) => {
         if (event.isPrimary) Module['touchHLEFastUntil'] = performance.now() + 4500;

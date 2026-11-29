@@ -888,12 +888,6 @@ impl Kernel {
                 // msgh_local_port of the received message is the port it came
                 // on
                 write_u32(&mut self.mem, msg + 12, n);
-                if let Some(kind @ (1006..=1009 | 1012..=1013)) = graphics_event_kind(&m) {
-                    echo!(
-                        "frame probe: pid {} consumed system button {kind}",
-                        self.pid
-                    );
-                }
                 if sender == 1 {
                     // Follow the GraphicsServices port that receives
                     // SpringBoard's touch and lifecycle events.

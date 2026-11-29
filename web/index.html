@@ -493,9 +493,20 @@ enter the root filesystem key for your own firmware. This browser remembers it a
       }
       throw new Error('Unsupported binary plist object');
     };
+    const cache = new Array(count);
+    const resolving = new Set();
     const object = (ref, depth) => {
       if (ref >= count) throw new Error('Bad binary plist reference');
-      return objectAt(offsets[ref], depth)[0];
+      if (cache[ref] !== undefined) return cache[ref];
+      if (resolving.has(ref)) throw new Error('Circular binary plist reference');
+      resolving.add(ref);
+      try {
+        const value = objectAt(offsets[ref], depth)[0];
+        cache[ref] = value;
+        return value;
+      } finally {
+        resolving.delete(ref);
+      }
     };
     return object(top, 0);
   }

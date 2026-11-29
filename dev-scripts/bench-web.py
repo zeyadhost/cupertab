@@ -110,15 +110,30 @@ def transition(page, cdp, box, start, previous, expected, name):
     raise RuntimeError(f"{name} did not settle on the expected screen")
 
 
+def wait_for_page_state(page, ready, timeout):
+    # The web recovery screen means this sample cannot reach the expected
+    # state. Older builds do not have a separate reload button.
+    page.wait_for_function(
+        f"() => ({ready}) || document.querySelector('#reload:not([hidden])')",
+        timeout=timeout,
+    )
+    if page.locator("#reload").is_visible():
+        raise RuntimeError(page.locator("#status").inner_text())
+
+
 def boot(page, cdp, url, ipsw, key, mode, throttle):
     cdp.send("Emulation.setCPUThrottlingRate", {"rate": 1})
     page.goto(f"{url}?snapshot={mode}", wait_until="load")
-    page.wait_for_function("!document.getElementById('ipsw').disabled", timeout=60_000)
+    wait_for_page_state(page, "!document.getElementById('ipsw').disabled", timeout=60_000)
     page.locator("#rootfs-key").fill(key)
     cdp.send("Emulation.setCPUThrottlingRate", {"rate": throttle})
     start = monotonic()
     page.locator("#ipsw").set_input_files(ipsw)
-    page.wait_for_function("document.getElementById('status').textContent.startsWith('Running ')", timeout=150_000)
+    wait_for_page_state(
+        page,
+        "document.getElementById('status').textContent.startsWith('Running ')",
+        timeout=150_000,
+    )
     seconds = monotonic() - start
     box = page.locator("#canvas").bounding_box()
     if box is None or (box["width"], box["height"]) != (320, 480):

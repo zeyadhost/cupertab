@@ -548,10 +548,14 @@ enter the root filesystem key for your own firmware. This browser remembers it a
       const text = new TextDecoder().decode(bytes);
       const doc = new DOMParser().parseFromString(text, 'application/xml');
       if (doc.querySelector('parsererror')) throw new Error('Bad XML plist');
-      const keys = Array.from(doc.getElementsByTagName('key'));
+      const dict = Array.from(doc.documentElement?.children || []).find((element) => element.tagName === 'dict');
+      if (!dict) throw new Error('Bad XML plist');
       const value = (key) => {
-        const element = keys.find((candidate) => candidate.textContent === key)?.nextElementSibling;
-        return element?.tagName === 'string' ? element.textContent : undefined;
+        for (let i = 0; i < dict.children.length - 1; i++) {
+          if (dict.children[i].tagName !== 'key' || dict.children[i].textContent !== key) continue;
+          const element = dict.children[i + 1];
+          return element.tagName === 'string' ? element.textContent : undefined;
+        }
       };
       root = {
         ProductType: value('ProductType'),

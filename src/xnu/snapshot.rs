@@ -782,11 +782,13 @@ fn restore(fw: Firmware, overlay: &Path, b: &[u8]) -> Result<Kernel, Box<Firmwar
         let (pid, words, (vm, fds, cwd)) =
             <(u32, [u32; 4], (VmMap, HashMap<u32, OpenFile>, String))>::get(&mut r);
         let mem = get_mem(&mut r, &shared_cache);
+        let mut cpu = Cpu::new(None);
+        cpu.set_shared_cache(&shared_cache);
         procs.push((
             pid,
             Parked {
                 mem,
-                cpu: Cpu::new(None),
+                cpu,
                 vm,
                 fds,
                 cwd,

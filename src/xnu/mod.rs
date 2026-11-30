@@ -555,7 +555,7 @@ impl Kernel {
             t.exited = true;
         }
         lockdown::job_exited(pid, status);
-        self.note_proc_event(pid, vfs::NOTE_EXIT, status as u32);
+        self.note_proc_event(pid, vfs::NOTE_EXIT, 0);
         log!("xnu: pid {pid} exited with status {status}");
     }
 
@@ -571,7 +571,7 @@ impl Kernel {
         }
         self.parked.remove(&pid);
         lockdown::job_exited(pid, 9);
-        self.note_proc_event(pid, vfs::NOTE_EXIT, 9);
+        self.note_proc_event(pid, vfs::NOTE_EXIT, 0);
         log!("xnu: killed pid {pid} to free memory");
     }
 

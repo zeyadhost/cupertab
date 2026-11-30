@@ -69,6 +69,11 @@ pub struct Port {
     pub is_set: bool,
 }
 
+pub struct PortNotification {
+    pub msgid: u32,
+    pub notify: u32,
+}
+
 pub struct Ipc {
     pub ports: HashMap<u32, Port>,
     pub(super) next_name: u32,
@@ -77,6 +82,11 @@ pub struct Ipc {
     pub bootstrap_port: u32,
     /// Bootstrap services by name.
     pub services: HashMap<String, u32>,
+    /// The process owning each bootstrap service's receive right. Kernel
+    /// services have no entry and never expire.
+    pub service_owners: HashMap<String, u32>,
+    /// mach_port_request_notification registrations, by watched port.
+    pub notifications: HashMap<u32, Vec<PortNotification>>,
     /// Missing services already reported, so repeated look-ups stay quiet.
     pub missing_services: std::collections::HashSet<String>,
     /// mk_timer ports and their armed deadlines (absolute time).
@@ -93,6 +103,8 @@ impl Ipc {
             host_port: 0,
             bootstrap_port: 0,
             services: HashMap::new(),
+            service_owners: HashMap::new(),
+            notifications: HashMap::new(),
             missing_services: Default::default(),
             timers: HashMap::new(),
             notifyd: Default::default(),
@@ -359,8 +371,25 @@ impl Kernel {
                     None => r(KERN_INVALID_NAME),
                 }
             }
-            // mach_port_request_notification: there is no previous port
-            3213 => Some(reply(msg, &[], &[(0, MACH_MSG_TYPE_PORT_SEND_ONCE)])),
+            // mach_port_request_notification. On iOS 4 this reaches the
+            // kernel as a MIG request rather than through the later trap.
+            3213 => {
+                const MACH_NOTIFY_DEAD_NAME: u32 = 72;
+                // As in the other kernelrpc MIG requests, the target task is
+                // implicit in user-space messages.
+                let (name, msgid) = (arg(0), arg(1));
+                let notify = if descs != 0 { le(msg, 28) } else { arg(3) };
+                if msgid == MACH_NOTIFY_DEAD_NAME {
+                    if notify == 0 {
+                        self.ipc.notifications.remove(&name);
+                    } else {
+                        self.ipc
+                            .notifications
+                            .insert(name, vec![PortNotification { msgid, notify }]);
+                    }
+                }
+                Some(reply(msg, &[], &[(0, MACH_MSG_TYPE_PORT_SEND_ONCE)]))
+            }
             // mach_port_extract_member(task, member, set)
             3227 => {
                 let (member, set) = (arg(0), arg(1));
@@ -766,6 +795,24 @@ impl Kernel {
         Some(KERN_SUCCESS)
     }
 
+    /// Delivers dead-name notifications for a port that no longer exists.
+    pub(super) fn port_died(&mut self, port: u32) {
+        let Some(requests) = self.ipc.notifications.remove(&port) else {
+            return;
+        };
+        for request in requests {
+            let mut data = Vec::with_capacity(36);
+            for w in [0, 36, 0, request.notify, 0, request.msgid] {
+                data.extend(w.to_le_bytes());
+            }
+            data.extend([0, 0, 0, 0, 1, 0, 0, 0]);
+            data.extend(port.to_le_bytes());
+            if let Some(p) = self.ipc.ports.get_mut(&request.notify) {
+                p.queue.push_back((data, 0, Vec::new()));
+            }
+        }
+    }
+
     pub(super) fn graphics_text_input(&mut self, event: crate::window::TextInputEvent) {
         use crate::window::TextInputEvent;
 
@@ -1064,6 +1111,7 @@ pub fn bootstrap_msg(k: &mut Kernel, msg: &[u8]) -> Option<Vec<u8>> {
             let port = if port == 0 {
                 let p = k.ipc.new_port();
                 k.ipc.services.insert(name.clone(), p);
+                k.ipc.service_owners.insert(name.clone(), k.pid);
                 p
             } else {
                 port
@@ -1079,7 +1127,8 @@ pub fn bootstrap_msg(k: &mut Kernel, msg: &[u8]) -> Option<Vec<u8>> {
             if k.trace {
                 log!("xnu: bootstrap_register({name:?}, {port:#x})");
             }
-            k.ipc.services.insert(name, port);
+            k.ipc.services.insert(name.clone(), port);
+            k.ipc.service_owners.insert(name, k.pid);
             Some(reply(msg, &[KERN_SUCCESS], &[]))
         }
         // bootstrap_look_up
@@ -1188,6 +1237,26 @@ pub fn trap(k: &mut Kernel, num: u32) -> Option<u32> {
                 k.current_thread().blocked = Some(block);
                 None
             }
+        }
+        // mach_port_request_notification. Only dead-name notifications are
+        // meaningful in this kernel; other notification kinds have no events
+        // to report. PIDs are never reused, so registrations can stay simple.
+        77 => {
+            const MACH_NOTIFY_DEAD_NAME: u32 = 72;
+            let (name, msgid, notify, previous) = (k.arg(1), k.arg(2), k.arg(4), k.arg(6));
+            if msgid == MACH_NOTIFY_DEAD_NAME {
+                if notify == 0 {
+                    k.ipc.notifications.remove(&name);
+                } else {
+                    k.ipc
+                        .notifications
+                        .insert(name, vec![PortNotification { msgid, notify }]);
+                }
+            }
+            if previous != 0 {
+                write_u32(&mut k.mem, previous, 0);
+            }
+            Some(KERN_SUCCESS)
         }
         // mk_timer_create
         91 => {

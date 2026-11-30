@@ -555,6 +555,10 @@ impl Kernel {
             t.exited = true;
         }
         let app_bundle_id = lockdown::running_app_bundle_id(pid);
+        self.retire_process_services(pid);
+        for port in self.process_ports(pid) {
+            self.port_died(port);
+        }
         lockdown::job_exited(pid, status);
         self.note_proc_event(pid, vfs::NOTE_EXIT, 0);
         if let Some(bundle_id) = app_bundle_id {
@@ -572,6 +576,10 @@ impl Kernel {
         }
         for t in self.threads.iter_mut().filter(|t| t.pid == pid) {
             t.exited = true;
+        }
+        self.retire_process_services(pid);
+        for port in self.process_ports(pid) {
+            self.port_died(port);
         }
         self.parked.remove(&pid);
         let app_bundle_id = lockdown::running_app_bundle_id(pid);
@@ -623,6 +631,39 @@ impl Kernel {
         }
     }
 
+    /// Removes bootstrap services whose receive owner exited.
+    fn retire_process_services(&mut self, pid: u32) {
+        let names: Vec<String> = self
+            .ipc
+            .service_owners
+            .iter()
+            .filter_map(|(name, owner)| (*owner == pid).then(|| name.clone()))
+            .collect();
+        for name in names {
+            self.ipc.service_owners.remove(&name);
+            if let Some(port) = self.ipc.services.remove(&name) {
+                self.port_died(port);
+            }
+        }
+    }
+
+    /// Kernel object ports whose lifetime is tied to a process.
+    fn process_ports(&self, pid: u32) -> Vec<u32> {
+        self.ipc
+            .ports
+            .iter()
+            .filter_map(|(&port, p)| match p.kobject {
+                Some(mach::KObject::Task(p)) if p == pid => Some(port),
+                Some(mach::KObject::Thread(idx))
+                    if self.threads.get(idx as usize).is_some_and(|t| t.pid == pid) =>
+                {
+                    Some(port)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Starts the jobs submitted to launchd since the last call, creating
     /// their Mach services first so clients can look them up right away.
     fn start_jobs(&mut self) {
@@ -641,7 +682,8 @@ impl Kernel {
             }
             for name in job.mach_services {
                 let port = self.ipc.new_port();
-                self.ipc.services.insert(name, port);
+                self.ipc.services.insert(name.clone(), port);
+                self.ipc.service_owners.insert(name, job.pid);
             }
             if let Err(e) = self.spawn_process(job.pid, &job.program, job.args, job.env) {
                 log!("xnu: couldn't start {}: {e}", job.label);
@@ -682,6 +724,14 @@ impl Kernel {
             self.ipc.services.insert(name.clone(), port);
         }
         let pid = lockdown::submit_job(service);
+        if let Some(names) = job
+            .get("MachServices")
+            .and_then(plist::Value::as_dictionary)
+        {
+            for name in names.keys() {
+                self.ipc.service_owners.insert(name.clone(), pid);
+            }
+        }
         if let Err(e) = self.spawn_process(pid, &program, args, Vec::new()) {
             log!("xnu: couldn't start {service}: {e}");
             lockdown::job_exited(pid, 1);

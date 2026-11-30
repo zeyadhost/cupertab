@@ -1138,9 +1138,13 @@ pub fn bootstrap_msg(k: &mut Kernel, msg: &[u8]) -> Option<Vec<u8>> {
         }
         // bootstrap_register(name, service_port)
         403 => {
+            const BOOTSTRAP_NAME_IN_USE: u32 = 1101;
             let port = le(msg, 28);
             if k.trace {
                 log!("xnu: bootstrap_register({name:?}, {port:#x})");
+            }
+            if k.ipc.services.contains_key(&name) {
+                return Some(reply(msg, &[BOOTSTRAP_NAME_IN_USE], &[]));
             }
             k.ipc.services.insert(name.clone(), port);
             k.ipc.service_owners.insert(name, k.pid);

@@ -40,10 +40,14 @@ pub struct Stat {
     pub nlink: u16,
 }
 
-/// Registered `EVFILT_USER` events.
+pub const NOTE_EXIT: u32 = 0x8000_0000;
+pub const NOTE_EXEC: u32 = 0x2000_0000;
+
+/// Registered `EVFILT_USER` and `EVFILT_PROC` events.
 #[derive(Default)]
 pub struct Kqueue {
     pub user: Vec<UserEvent>,
+    pub proc_events: Vec<ProcEvent>,
 }
 
 impl Kqueue {
@@ -53,6 +57,20 @@ impl Kqueue {
         self.user
             .iter()
             .any(|e| e.triggered && e.flags & EV_DISABLE == 0)
+            || self
+                .proc_events
+                .iter()
+                .any(|e| e.pending_fflags != 0 && e.flags & EV_DISABLE == 0)
+    }
+
+    pub fn note_proc(&mut self, pid: u32, fflags: u32, data: u32) {
+        for e in &mut self.proc_events {
+            if e.ident == pid && e.fflags & fflags != 0 {
+                log_dbg!("xnu: proc kevent fired pid {pid} fflags {fflags:#x}");
+                e.pending_fflags |= fflags;
+                e.data = data;
+            }
+        }
     }
 }
 
@@ -63,6 +81,16 @@ pub struct UserEvent {
     /// `EV_ONESHOT`, `EV_CLEAR` and `EV_DISABLE` as last registered.
     pub flags: u16,
     pub triggered: bool,
+}
+
+pub struct ProcEvent {
+    pub ident: u32,
+    pub udata: u32,
+    pub fflags: u32,
+    /// `EV_ONESHOT`, `EV_CLEAR` and `EV_DISABLE` as last registered.
+    pub flags: u16,
+    pub pending_fflags: u32,
+    pub data: u32,
 }
 
 /// A POSIX shared memory object's contents while it isn't mapped.
@@ -721,7 +749,27 @@ impl Vfs {
 
 #[cfg(test)]
 mod tests {
-    use super::{MappingCache, MappingKey, Rc};
+    use super::{Kqueue, MappingCache, MappingKey, ProcEvent, Rc, NOTE_EXEC, NOTE_EXIT};
+
+    #[test]
+    fn proc_kqueue_notes_only_matching_events() {
+        let mut kq = Kqueue::default();
+        kq.proc_events.push(ProcEvent {
+            ident: 3,
+            udata: 0,
+            fflags: NOTE_EXIT,
+            flags: 0,
+            pending_fflags: 0,
+            data: 0,
+        });
+        kq.note_proc(4, NOTE_EXIT, 9);
+        kq.note_proc(3, NOTE_EXEC, 0);
+        assert!(!kq.pending());
+        kq.note_proc(3, NOTE_EXIT, 9);
+        assert!(kq.pending());
+        assert_eq!(kq.proc_events[0].pending_fflags, NOTE_EXIT);
+        assert_eq!(kq.proc_events[0].data, 9);
+    }
 
     #[test]
     fn firmware_mapping_cache_matches_ranges_and_evicts_least_recently_used() {

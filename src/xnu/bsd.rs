@@ -1035,13 +1035,14 @@ pub fn syscall(k: &mut Kernel, num: u32, args_from: usize) -> Ret {
 
 /// kevent(kq, changelist, nchanges, eventlist, nevents, timeout).
 ///
-/// Only `EVFILT_USER` events are tracked; other registrations are accepted
-/// and never fire. `EV_RECEIPT` changes are echoed back at once, as libdispatch
-/// expects. With nothing to report, the thread sleeps for at most 10ms (or
-/// the timeout if shorter) and gets 0 events, so callers poll again for
-/// events triggered meanwhile.
+/// `EVFILT_USER` events are tracked, and `EVFILT_PROC` reports process exec
+/// and exit. Other registrations are accepted and never fire. `EV_RECEIPT`
+/// changes are echoed back at once, as libdispatch expects. With nothing to
+/// report, the thread sleeps for at most 10ms (or the timeout if shorter) and
+/// gets 0 events, so callers poll again for events triggered meanwhile.
 fn kevent(k: &mut Kernel, args: &[u32; 8]) -> Ret {
     const EVFILT_USER: i16 = -10;
+    const EVFILT_PROC: i16 = -5;
     const EV_ADD: u16 = 0x1;
     const EV_DELETE: u16 = 0x2;
     const EV_ENABLE: u16 = 0x4;
@@ -1110,6 +1111,49 @@ fn kevent(k: &mut Kernel, args: &[u32; 8]) -> Ret {
                     }
                     e.triggered |= fflags & NOTE_TRIGGER != 0;
                 }
+            } else if filter == EVFILT_PROC {
+                if flags & (EV_ADD | EV_DELETE) != 0 {
+                    log_dbg!("xnu: proc kevent pid {ident} fflags {fflags:#x} flags {flags:#x}");
+                }
+                let pos = kq.proc_events.iter().position(|e| e.ident == ident);
+                if flags & EV_DELETE != 0 {
+                    if let Some(p) = pos {
+                        kq.proc_events.remove(p);
+                    }
+                } else if let Some(p) = pos.or_else(|| {
+                    (flags & EV_ADD != 0).then(|| {
+                        kq.proc_events.push(vfs::ProcEvent {
+                            ident,
+                            udata,
+                            fflags,
+                            flags: 0,
+                            pending_fflags: 0,
+                            data: 0,
+                        });
+                        kq.proc_events.len() - 1
+                    })
+                }) {
+                    let e = &mut kq.proc_events[p];
+                    if flags & EV_ADD != 0 {
+                        e.udata = udata;
+                        e.fflags = fflags;
+                        e.flags = flags & (EV_ONESHOT | EV_CLEAR);
+                        // Cupertab starts a process already execed, while a
+                        // real spawn leaves a window for the launcher to
+                        // register before exec. Report that existing state
+                        // immediately so `waitToExecOrExit` cannot miss it.
+                        if fflags & vfs::NOTE_EXEC != 0
+                            && (ident == k.pid || k.parked.contains_key(&ident))
+                        {
+                            e.pending_fflags |= vfs::NOTE_EXEC;
+                        }
+                    }
+                    if flags & EV_DISABLE != 0 {
+                        e.flags |= EV_DISABLE;
+                    } else if flags & EV_ENABLE != 0 {
+                        e.flags &= !EV_DISABLE;
+                    }
+                }
             }
             if flags & EV_RECEIPT != 0 {
                 out.push([
@@ -1146,6 +1190,32 @@ fn kevent(k: &mut Kernel, args: &[u32; 8]) -> Ret {
             }
             keep.extend(requeue);
             kq.user = keep;
+
+            let mut keep = Vec::new();
+            let mut requeue = Vec::new();
+            for mut e in std::mem::take(&mut kq.proc_events) {
+                if out.len() >= nevents as usize
+                    || e.pending_fflags == 0
+                    || e.flags & EV_DISABLE != 0
+                {
+                    keep.push(e);
+                    continue;
+                }
+                let filter_flags = EVFILT_PROC as u16 as u32;
+                out.push([e.ident, filter_flags, e.pending_fflags, e.data, e.udata]);
+                if e.flags & EV_ONESHOT != 0 {
+                    continue;
+                }
+                if e.flags & EV_CLEAR != 0 {
+                    e.pending_fflags = 0;
+                    e.data = 0;
+                    keep.push(e);
+                } else {
+                    requeue.push(e);
+                }
+            }
+            keep.extend(requeue);
+            kq.proc_events = keep;
         }
     }
     if !out.is_empty() || nevents == 0 {

@@ -544,6 +544,7 @@ impl Kernel {
             pid,
         });
         log!("xnu: started {exe_path} as pid {pid}");
+        self.note_proc_event(pid, vfs::NOTE_EXEC, 0);
         Ok(())
     }
 
@@ -554,6 +555,7 @@ impl Kernel {
             t.exited = true;
         }
         lockdown::job_exited(pid, status);
+        self.note_proc_event(pid, vfs::NOTE_EXIT, status as u32);
         log!("xnu: pid {pid} exited with status {status}");
     }
 
@@ -569,7 +571,31 @@ impl Kernel {
         }
         self.parked.remove(&pid);
         lockdown::job_exited(pid, 9);
+        self.note_proc_event(pid, vfs::NOTE_EXIT, 9);
         log!("xnu: killed pid {pid} to free memory");
+    }
+
+    /// Reports a process event to every kqueue registered for it.
+    fn note_proc_event(&mut self, pid: u32, fflags: u32, data: u32) {
+        let mut queues = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut collect = |fds: &std::collections::HashMap<u32, vfs::OpenFile>| {
+            for file in fds.values() {
+                if let vfs::FileKind::Kqueue(kq) = &file.kind {
+                    let ptr = std::rc::Rc::as_ptr(kq) as usize;
+                    if seen.insert(ptr) {
+                        queues.push(kq.clone());
+                    }
+                }
+            }
+        };
+        collect(&self.vfs.fds);
+        for parked in self.parked.values() {
+            collect(&parked.fds);
+        }
+        for kq in queues {
+            kq.borrow_mut().note_proc(pid, fflags, data);
+        }
     }
 
     /// A process's memory, whether or not it is the running one.

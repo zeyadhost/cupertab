@@ -1201,7 +1201,7 @@ fn kevent(k: &mut Kernel, args: &[u32; 8]) -> Ret {
                     keep.push(e);
                     continue;
                 }
-                let filter_flags = EVFILT_PROC as u16 as u32;
+                let filter_flags = EVFILT_PROC as u16 as u32 | (e.flags as u32) << 16;
                 out.push([e.ident, filter_flags, e.pending_fflags, e.data, e.udata]);
                 if e.flags & EV_ONESHOT != 0 {
                     continue;

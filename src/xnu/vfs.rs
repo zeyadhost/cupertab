@@ -42,6 +42,7 @@ pub struct Stat {
 
 pub const NOTE_EXIT: u32 = 0x8000_0000;
 pub const NOTE_EXEC: u32 = 0x2000_0000;
+pub const NOTE_REAP: u32 = 0x1000_0000;
 
 /// Registered `EVFILT_USER` and `EVFILT_PROC` events.
 #[derive(Default)]
@@ -64,11 +65,17 @@ impl Kqueue {
     }
 
     pub fn note_proc(&mut self, pid: u32, fflags: u32, data: u32) {
+        const EV_EOF: u16 = 0x8000;
+        const EV_ONESHOT: u16 = 0x0010;
         for e in &mut self.proc_events {
             if e.ident == pid && e.fflags & fflags != 0 {
                 log_dbg!("xnu: proc kevent fired pid {pid} fflags {fflags:#x}");
                 e.pending_fflags |= fflags;
                 e.data = data;
+                // Without NOTE_REAP, process exit is terminal for the watch.
+                if fflags == NOTE_EXIT && e.fflags & NOTE_REAP == 0 {
+                    e.flags |= EV_EOF | EV_ONESHOT;
+                }
             }
         }
     }
@@ -87,7 +94,7 @@ pub struct ProcEvent {
     pub ident: u32,
     pub udata: u32,
     pub fflags: u32,
-    /// `EV_ONESHOT`, `EV_CLEAR` and `EV_DISABLE` as last registered.
+    /// `EV_ONESHOT`, `EV_CLEAR`, `EV_DISABLE` and terminal `EV_EOF` state.
     pub flags: u16,
     pub pending_fflags: u32,
     pub data: u32,
@@ -769,6 +776,7 @@ mod tests {
         assert!(kq.pending());
         assert_eq!(kq.proc_events[0].pending_fflags, NOTE_EXIT);
         assert_eq!(kq.proc_events[0].data, 9);
+        assert_eq!(kq.proc_events[0].flags, 0x8010); // EV_EOF | EV_ONESHOT
     }
 
     #[test]

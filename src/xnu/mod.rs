@@ -637,12 +637,14 @@ impl Kernel {
             .ipc
             .service_owners
             .iter()
-            .filter_map(|(name, owner)| (*owner == pid).then(|| name.clone()))
+            .filter(|(_, owner)| **owner == pid)
+            .map(|(name, _)| name.clone())
             .collect();
         for name in names {
             self.ipc.service_owners.remove(&name);
             if let Some(port) = self.ipc.services.remove(&name) {
                 self.port_died(port);
+                self.ipc.ports.remove(&port);
             }
         }
     }

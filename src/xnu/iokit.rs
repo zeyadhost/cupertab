@@ -891,7 +891,10 @@ fn run_mbx_commands(k: &mut Kernel, start: u32, len: u32) {
         }
         // Opaque solid quads clear the area exposed as a folder moves.
         if w.len() >= 24 && w[0] == 7 && w[1] == 0x70 {
-            if let Some(dst) = mbx_surface(k, w[4]) {
+            if let Some(s) =
+                mbx_surface_info(k, w[4]).filter(|s| s.pid == k.pid && s.bytes_per_element == 4)
+            {
+                let dst = (s.addr, s.bytes_per_row, s.width, s.height);
                 mbx_draw_solid_quad(&mut k.mem, dst, &w);
             }
         }

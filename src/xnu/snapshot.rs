@@ -309,7 +309,7 @@ snap_struct!(UserEvent: ident, udata, fflags, flags, triggered);
 snap_struct!(ProcEvent: ident, udata, fflags, flags, pending_fflags, data);
 snap_struct!(ShmMap: pid, addr, len, refs, shm);
 snap_struct!(Port: kobject, queue, sets, is_set);
-snap_struct!(PortNotification: msgid, notify);
+snap_struct!(PortNotification: owner, msgid, notify);
 snap_struct!(Ipc: ports, next_name, task_port, host_port, bootstrap_port, services,
     service_owners, notifications, missing_services, timers, notifyd);
 snap_struct!(Notifyd: states, tokens, next_token, slots, shm);

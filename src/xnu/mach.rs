@@ -70,6 +70,7 @@ pub struct Port {
 }
 
 pub struct PortNotification {
+    pub owner: u32,
     pub msgid: u32,
     pub notify: u32,
 }
@@ -380,12 +381,26 @@ impl Kernel {
                 let (name, msgid) = (arg(0), arg(1));
                 let notify = if descs != 0 { le(msg, 28) } else { arg(3) };
                 if msgid == MACH_NOTIFY_DEAD_NAME {
-                    if notify == 0 {
-                        self.ipc.notifications.remove(&name);
-                    } else {
+                    let empty = if notify == 0 {
+                        if let Some(watches) = self.ipc.notifications.get_mut(&name) {
+                            watches.retain(|watch| watch.owner != self.pid);
+                        }
                         self.ipc
                             .notifications
-                            .insert(name, vec![PortNotification { msgid, notify }]);
+                            .get(&name)
+                            .is_some_and(|watches| watches.is_empty())
+                    } else {
+                        let watches = self.ipc.notifications.entry(name).or_default();
+                        watches.retain(|watch| watch.owner != self.pid);
+                        watches.push(PortNotification {
+                            owner: self.pid,
+                            msgid,
+                            notify,
+                        });
+                        false
+                    };
+                    if empty {
+                        self.ipc.notifications.remove(&name);
                     }
                 }
                 Some(reply(msg, &[], &[(0, MACH_MSG_TYPE_PORT_SEND_ONCE)]))
@@ -1245,12 +1260,26 @@ pub fn trap(k: &mut Kernel, num: u32) -> Option<u32> {
             const MACH_NOTIFY_DEAD_NAME: u32 = 72;
             let (name, msgid, notify, previous) = (k.arg(1), k.arg(2), k.arg(4), k.arg(6));
             if msgid == MACH_NOTIFY_DEAD_NAME {
-                if notify == 0 {
-                    k.ipc.notifications.remove(&name);
-                } else {
+                let empty = if notify == 0 {
+                    if let Some(watches) = k.ipc.notifications.get_mut(&name) {
+                        watches.retain(|watch| watch.owner != k.pid);
+                    }
                     k.ipc
                         .notifications
-                        .insert(name, vec![PortNotification { msgid, notify }]);
+                        .get(&name)
+                        .is_some_and(|watches| watches.is_empty())
+                } else {
+                    let watches = k.ipc.notifications.entry(name).or_default();
+                    watches.retain(|watch| watch.owner != k.pid);
+                    watches.push(PortNotification {
+                        owner: k.pid,
+                        msgid,
+                        notify,
+                    });
+                    false
+                };
+                if empty {
+                    k.ipc.notifications.remove(&name);
                 }
             }
             if previous != 0 {

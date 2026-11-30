@@ -812,7 +812,8 @@ impl Kernel {
             return;
         };
         let info_size = if info.is_empty() { 0 } else { info.len() + 1 };
-        let mut data = vec![0; GRAPHICS_EVENT_HEADER + info_size];
+        // Mach message trailers start on the next four-byte boundary.
+        let mut data = vec![0; GRAPHICS_EVENT_HEADER + info_size.next_multiple_of(4)];
         for (offset, value) in [
             (0, RECEIVED_SEND_RIGHT),
             (4, data.len() as u32),

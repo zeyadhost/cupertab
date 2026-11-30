@@ -1448,6 +1448,8 @@ pub fn bsd_extra(k: &mut Kernel, num: u32) -> Option<Ret> {
             if k.arg(3) != 0 {
                 k.semaphore_signal(k.arg(3));
             }
+            let port = k.current_thread().port;
+            k.port_died(port);
             k.current_thread().exited = true;
             Some(Ret::Ok(0, 0))
         }

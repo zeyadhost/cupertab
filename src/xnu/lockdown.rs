@@ -184,6 +184,7 @@ pub struct Spawn {
 
 pub(super) struct Job {
     pub(super) label: String,
+    pub(super) bundle_id: Option<String>,
     pub(super) pid: u32,
     pub(super) exit: Option<i32>,
 }
@@ -235,6 +236,15 @@ pub fn running_apps() -> Vec<u32> {
     })
 }
 
+pub fn running_app_bundle_id(pid: u32) -> Option<String> {
+    LAUNCHD.with_borrow(|l| {
+        l.jobs
+            .iter()
+            .find(|j| j.pid == pid && j.exit.is_none())
+            .and_then(|j| j.bundle_id.clone())
+    })
+}
+
 pub fn job_exited(pid: u32, status: i32) {
     LAUNCHD.with_borrow_mut(|l| {
         if let Some(job) = l.jobs.iter_mut().find(|j| j.pid == pid) {
@@ -248,8 +258,14 @@ impl Launchd {
         let pid = self.next_pid;
         self.next_pid += 1;
         self.jobs.retain(|j| j.label != label);
+        let bundle_id = label
+            .strip_prefix("UIKitApplication:")
+            .and_then(|s| s.split('[').next())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         self.jobs.push(Job {
             label: label.to_string(),
+            bundle_id,
             pid,
             exit: None,
         });

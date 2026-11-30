@@ -799,10 +799,11 @@ impl Kernel {
         }
     }
 
-    #[cfg(target_os = "emscripten")]
-    pub(super) fn graphics_silent_switch(&mut self, silent: bool) {
-        // SpringBoard handles kGSEventRingerOff and kGSEventRingerOn.
-        let kind: u32 = if silent { 1012 } else { 1013 };
+    pub(super) fn graphics_application_exit(&mut self, pid: u32, bundle_id: &str) {
+        self.graphics_system_event(2009, pid, bundle_id.as_bytes());
+    }
+
+    fn graphics_system_event(&mut self, kind: u32, sender_pid: u32, info: &[u8]) {
         let Some(&port) = self.ipc.services.get("PurpleSystemEventPort") else {
             return;
         };
@@ -810,10 +811,11 @@ impl Kernel {
         let Some(destination) = self.ipc.ports.get_mut(&port) else {
             return;
         };
-        let mut data = vec![0; GRAPHICS_EVENT_HEADER];
+        let info_size = if info.is_empty() { 0 } else { info.len() + 1 };
+        let mut data = vec![0; GRAPHICS_EVENT_HEADER + info_size];
         for (offset, value) in [
             (0, RECEIVED_SEND_RIGHT),
-            (4, GRAPHICS_EVENT_HEADER as u32),
+            (4, data.len() as u32),
             (12, port),
             (20, GRAPHICS_EVENT_ID),
             (24, kind),
@@ -821,7 +823,16 @@ impl Kernel {
             data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
         data[52..60].copy_from_slice(&timestamp.to_le_bytes());
-        destination.queue.push_back((data, 1, Vec::new()));
+        data[68..72].copy_from_slice(&sender_pid.to_le_bytes());
+        data[72..76].copy_from_slice(&(info_size as u32).to_le_bytes());
+        data[GRAPHICS_EVENT_HEADER..GRAPHICS_EVENT_HEADER + info.len()].copy_from_slice(info);
+        destination.queue.push_back((data, sender_pid, Vec::new()));
+    }
+
+    #[cfg(target_os = "emscripten")]
+    pub(super) fn graphics_silent_switch(&mut self, silent: bool) {
+        // SpringBoard handles kGSEventRingerOff and kGSEventRingerOn.
+        self.graphics_system_event(if silent { 1012 } else { 1013 }, 1, &[]);
     }
 
     fn try_receive(&mut self, msg: u32, option: u32, rcv_size: u32, name: u32) -> Option<u32> {

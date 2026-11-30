@@ -320,7 +320,7 @@ snap_struct!(VSync: port, callback, refcon, next);
 snap_struct!(Registry: entries, surfaces, presented_surface, lcd_owner, mbx_command_buffer,
     mbx_handles, next_mbx_handle, notify_ports, vsyncs, hid_queues);
 snap_struct!(Socket: service, rx, tx);
-snap_struct!(Job: label, pid, exit);
+snap_struct!(Job: label, bundle_id, pid, exit);
 snap_struct!(Spawn: label, pid, program, args, env, mach_services);
 snap_struct!(Launchd: jobs, spawns, kills, next_pid);
 snap_struct!(Thread: id, tid, port, context, tls, blocked, exited, pid);

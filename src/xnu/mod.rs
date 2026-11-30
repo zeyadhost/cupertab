@@ -554,8 +554,12 @@ impl Kernel {
         for t in self.threads.iter_mut().filter(|t| t.pid == pid) {
             t.exited = true;
         }
+        let app_bundle_id = lockdown::running_app_bundle_id(pid);
         lockdown::job_exited(pid, status);
         self.note_proc_event(pid, vfs::NOTE_EXIT, 0);
+        if let Some(bundle_id) = app_bundle_id {
+            self.graphics_application_exit(pid, &bundle_id);
+        }
         log!("xnu: pid {pid} exited with status {status}");
     }
 
@@ -570,8 +574,12 @@ impl Kernel {
             t.exited = true;
         }
         self.parked.remove(&pid);
+        let app_bundle_id = lockdown::running_app_bundle_id(pid);
         lockdown::job_exited(pid, 9);
         self.note_proc_event(pid, vfs::NOTE_EXIT, 0);
+        if let Some(bundle_id) = app_bundle_id {
+            self.graphics_application_exit(pid, &bundle_id);
+        }
         log!("xnu: killed pid {pid} to free memory");
     }
 

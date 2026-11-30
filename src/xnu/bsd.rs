@@ -1014,6 +1014,9 @@ pub fn syscall(k: &mut Kernel, num: u32, args_from: usize) -> Ret {
         }
         327 => ok(0), // issetugid
         336 => Ret::Err(ENOTSUP),
+        // pid_hibernate: no freezer/compressor exists to uphold, as on iOS
+        // kernels built without CONFIG_FREEZE.
+        434 => ok(0),
         // thread_selfid
         372 => {
             let tid = k.threads[k.current].tid + 100;

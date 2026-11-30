@@ -322,7 +322,7 @@ snap_struct!(Registry: entries, surfaces, presented_surface, lcd_owner, mbx_comm
 snap_struct!(Socket: service, rx, tx);
 snap_struct!(Job: label, bundle_id, pid, exit);
 snap_struct!(Spawn: label, pid, program, args, env, mach_services);
-snap_struct!(Launchd: jobs, spawns, kills, next_pid);
+snap_struct!(Launchd: jobs, bundle_ids, spawns, kills, next_pid);
 snap_struct!(Thread: id, tid, port, context, tls, blocked, exited, pid);
 
 impl Put for Prot {

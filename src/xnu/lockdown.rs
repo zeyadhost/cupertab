@@ -192,6 +192,8 @@ pub(super) struct Job {
 /// launchd's jobs, which outlive the connection that submitted them.
 pub(super) struct Launchd {
     pub(super) jobs: Vec<Job>,
+    /// Bundle IDs by never-reused PID, including jobs removed before exit.
+    pub(super) bundle_ids: Vec<(u32, String)>,
     pub(super) spawns: Vec<Spawn>,
     /// Processes of removed jobs, for the kernel to end.
     pub(super) kills: Vec<u32>,
@@ -201,6 +203,7 @@ pub(super) struct Launchd {
 thread_local! {
     pub(super) static LAUNCHD: RefCell<Launchd> = const { RefCell::new(Launchd {
         jobs: Vec::new(),
+        bundle_ids: Vec::new(),
         spawns: Vec::new(),
         kills: Vec::new(),
         // SpringBoard is 1.
@@ -242,6 +245,12 @@ pub fn running_app_bundle_id(pid: u32) -> Option<String> {
             .iter()
             .find(|j| j.pid == pid && j.exit.is_none())
             .and_then(|j| j.bundle_id.clone())
+            .or_else(|| {
+                l.bundle_ids
+                    .iter()
+                    .find(|(p, _)| *p == pid)
+                    .map(|(_, id)| id.clone())
+            })
     })
 }
 
@@ -263,6 +272,9 @@ impl Launchd {
             .and_then(|s| s.split('[').next())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        if let Some(bundle_id) = &bundle_id {
+            self.bundle_ids.push((pid, bundle_id.clone()));
+        }
         self.jobs.push(Job {
             label: label.to_string(),
             bundle_id,

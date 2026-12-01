@@ -54,6 +54,28 @@ enum AudioFileInner {
     Symphonia(symphonia_formats::SymphoniaDecodedToPcm),
 }
 
+fn wav_data_is_complete(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return false;
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let data = pos + 8;
+        if &bytes[pos..pos + 4] == b"data" {
+            return size <= bytes.len() - data;
+        }
+        let Some(next) = data
+            .checked_add(size)
+            .and_then(|end| end.checked_add(size % 2))
+        else {
+            return false;
+        };
+        pos = next;
+    }
+    false
+}
+
 impl AudioFile {
     pub fn open_for_reading<P: AsRef<GuestPath>>(
         path: P,
@@ -83,6 +105,9 @@ impl AudioFile {
         // using temporary readers for checking if the file is the supported
         // format, then recreating the reader if that works.
         if let Ok(spec) = hound::WavReader::new(Cursor::new(&bytes)).map(|r| r.spec()) {
+            if !wav_data_is_complete(&bytes) {
+                return Err(AudioFileOpenError::FileDecodeError);
+            }
             // Hound supports more linear PCM layouts than the rest of this
             // module. Reject them here rather than exposing metadata or sample
             // decoding paths that callers have not been written for.
@@ -299,5 +324,13 @@ mod tests {
             };
             assert!(AudioFile::read_from_vec(wav_bytes(bits, format)).is_err());
         }
+    }
+
+    #[test]
+    fn wav_reader_rejects_a_data_chunk_past_the_file_end() {
+        let mut bytes = wav_bytes(16, hound::SampleFormat::Int);
+        let data = bytes.windows(4).position(|w| w == b"data").unwrap();
+        bytes[data + 4..data + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(AudioFile::read_from_vec(bytes).is_err());
     }
 }

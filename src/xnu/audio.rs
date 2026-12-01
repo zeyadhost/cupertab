@@ -265,7 +265,11 @@ impl Kernel {
         let Some((path, sound_id)) = parse_action_data(msg) else {
             return;
         };
-        self.audio.sounds.insert((self.pid, sound_id), path.clone());
+        let key = (self.pid, sound_id);
+        if self.audio.sounds.get(&key).is_some_and(|old| *old != path) {
+            self.audio.unload(key);
+        }
+        self.audio.sounds.insert(key, path.clone());
         log!("xnu: registered system sound {sound_id}: {path}");
     }
 

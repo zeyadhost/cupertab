@@ -1181,6 +1181,7 @@ fn kevent(k: &mut Kernel, args: &[u32; 8]) -> Ret {
                     log_dbg!("xnu: proc kevent pid {ident} fflags {fflags:#x} flags {flags:#x}");
                 }
                 let pos = kq.proc_events.iter().position(|e| e.ident == ident);
+                let created = pos.is_none();
                 if flags & EV_DELETE != 0 {
                     if let Some(p) = pos {
                         kq.proc_events.remove(p);
@@ -1216,7 +1217,8 @@ fn kevent(k: &mut Kernel, args: &[u32; 8]) -> Ret {
                         // real spawn leaves a window for the launcher to
                         // register before exec. Report that existing state
                         // immediately so `waitToExecOrExit` cannot miss it.
-                        if fflags & vfs::NOTE_EXEC != 0
+                        if created
+                            && fflags & vfs::NOTE_EXEC != 0
                             && (ident == k.pid || k.parked.contains_key(&ident))
                         {
                             e.pending_fflags |= vfs::NOTE_EXEC;

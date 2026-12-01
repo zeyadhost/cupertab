@@ -82,7 +82,15 @@ impl AudioFile {
         // which is appropriate for the file. This is worked around here by
         // using temporary readers for checking if the file is the supported
         // format, then recreating the reader if that works.
-        if hound::WavReader::new(Cursor::new(&bytes)).is_ok() {
+        if let Ok(spec) = hound::WavReader::new(Cursor::new(&bytes)).map(|r| r.spec()) {
+            // Hound supports more linear PCM layouts than the rest of this
+            // module. Reject them here rather than exposing metadata or sample
+            // decoding paths that callers have not been written for.
+            if !matches!(spec.bits_per_sample, 8 | 16)
+                || spec.sample_format != hound::SampleFormat::Int
+            {
+                return Err(AudioFileOpenError::FileDecodeError);
+            }
             let reader = hound::WavReader::new(Cursor::new(bytes)).unwrap();
             Ok(AudioFile(AudioFileInner::Wave(reader)))
         // TODO: Real MP3/MP4/Non-linear PCM container handling. Currently we
@@ -105,10 +113,14 @@ impl AudioFile {
                     bits_per_sample,
                     sample_format,
                 } = wave_reader.spec();
+                // `read_from_vec` rejects layouts outside this invariant.
+                assert!(matches!(bits_per_sample, 8 | 16));
+                assert!(sample_format == hound::SampleFormat::Int);
+
                 AudioDescription {
                     sample_rate: sample_rate.into(),
                     format: AudioFormat::LinearPcm {
-                        is_float: sample_format == hound::SampleFormat::Float,
+                        is_float: false,
                         is_little_endian: true,
                     },
                     bytes_per_packet: u32::from(channels * bits_per_sample / 8),
@@ -278,20 +290,14 @@ mod tests {
     }
 
     #[test]
-    fn wav_description_exposes_unsupported_formats_without_panicking() {
+    fn wav_reader_rejects_unsupported_formats_without_panicking() {
         for (bits, float) in [(24, false), (32, true)] {
             let format = if float {
                 hound::SampleFormat::Float
             } else {
                 hound::SampleFormat::Int
             };
-            let audio = AudioFile::read_from_vec(wav_bytes(bits, format)).unwrap();
-            let desc = audio.audio_description();
-            assert_eq!(desc.bits_per_channel, u32::from(bits));
-            assert!(matches!(
-                desc.format,
-                AudioFormat::LinearPcm { is_float, .. } if is_float == float
-            ));
+            assert!(AudioFile::read_from_vec(wav_bytes(bits, format)).is_err());
         }
     }
 }

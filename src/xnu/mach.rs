@@ -745,6 +745,7 @@ impl Kernel {
             if self.ipc.dead_ports.contains(&remote) {
                 return Some(MACH_SEND_INVALID_DEST);
             }
+            let port_object = port.kobject.clone();
             let mut data = request.to_vec();
             let bits = le(&data, 0);
             // MIG clients leave msgh_size to the kernel, which sets it from
@@ -768,7 +769,7 @@ impl Kernel {
                     p.owner = None;
                 }
             }
-            if let Some(obj) = port.kobject.clone() {
+            if let Some(obj) = port_object {
                 if let Some(rep) = self.kernel_msg(obj, &read_bytes(&self.mem, msg, send_size)) {
                     if local != 0 {
                         if let Some(p) = self.ipc.ports.get_mut(&local) {

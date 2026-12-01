@@ -71,6 +71,9 @@ fn wav_data_is_complete(bytes: &[u8]) -> bool {
         else {
             return false;
         };
+        if next > bytes.len() {
+            return false;
+        }
         pos = next;
     }
     false
@@ -332,5 +335,19 @@ mod tests {
         let data = bytes.windows(4).position(|w| w == b"data").unwrap();
         bytes[data + 4..data + 8].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(AudioFile::read_from_vec(bytes).is_err());
+    }
+
+    #[test]
+    fn wav_chunk_parser_rejects_an_out_of_file_chunk_end() {
+        let mut bytes = wav_bytes(16, hound::SampleFormat::Int);
+        let data = bytes.windows(4).position(|w| w == b"data").unwrap();
+        let mut fact = Vec::new();
+        fact.extend(b"fact");
+        fact.extend(0xffffffd0u32.to_le_bytes());
+        fact.extend([0; 4]);
+        bytes.splice(data..data, fact);
+        let riff_size = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        assert!(!wav_data_is_complete(&bytes));
     }
 }

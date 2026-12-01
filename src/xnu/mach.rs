@@ -761,6 +761,13 @@ impl Kernel {
                     .to_le_bytes(),
             );
             translate_descriptors(&mut data);
+            for transferred in receive_right_descriptors(&data) {
+                if let Some(p) = self.ipc.ports.get_mut(&transferred) {
+                    // Sending a receive right moves it out of the sender. The
+                    // kernel holds it in the message until receipt.
+                    p.owner = None;
+                }
+            }
             if let Some(obj) = port.kobject.clone() {
                 if let Some(rep) = self.kernel_msg(obj, &read_bytes(&self.mem, msg, send_size)) {
                     if local != 0 {
@@ -963,6 +970,11 @@ impl Kernel {
                     return Some(MACH_RCV_TOO_LARGE);
                 }
                 let (mut m, sender, ool) = p.queue.pop_front().unwrap();
+                for transferred in receive_right_descriptors(&m) {
+                    if let Some(p) = self.ipc.ports.get_mut(&transferred) {
+                        p.owner = Some(self.pid);
+                    }
+                }
                 if sender != self.pid {
                     // Another task's memory: give the receiver its own copy.
                     let offsets: Vec<usize> = ool_descriptors(&m).map(|(o, _, _)| o).collect();
@@ -1087,6 +1099,27 @@ fn received_disposition(disposition: u32) -> u32 {
         21 => MACH_MSG_TYPE_PORT_SEND_ONCE_RCV, // MAKE_SEND_ONCE
         d => d,
     }
+}
+
+/// Inline port descriptors carrying receive rights in a message.
+fn receive_right_descriptors(m: &[u8]) -> Vec<u32> {
+    const MACH_MSG_TYPE_PORT_RECEIVE: u8 = 16;
+    if m.len() < 28 || le(m, 0) & 0x80000000 == 0 {
+        return Vec::new();
+    }
+    let mut ports = Vec::new();
+    for i in 0..le(m, 24) as usize {
+        let o = 28 + i * 12;
+        if o + 12 > m.len() {
+            break;
+        }
+        // Byte 11 is the descriptor type; zero is a port descriptor. Byte 10
+        // is its disposition in both guest messages and this kernel's replies.
+        if m[o + 11] == 0 && m[o + 10] == MACH_MSG_TYPE_PORT_RECEIVE {
+            ports.push(le(m, o));
+        }
+    }
+    ports
 }
 
 /// Rewrites the dispositions of a complex message's port descriptors to the

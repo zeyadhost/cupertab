@@ -54,6 +54,31 @@ enum AudioFileInner {
     Symphonia(symphonia_formats::SymphoniaDecodedToPcm),
 }
 
+fn wav_data_is_complete(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return false;
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let data = pos + 8;
+        if &bytes[pos..pos + 4] == b"data" {
+            return size <= bytes.len() - data;
+        }
+        let Some(next) = data
+            .checked_add(size)
+            .and_then(|end| end.checked_add(size % 2))
+        else {
+            return false;
+        };
+        if next > bytes.len() {
+            return false;
+        }
+        pos = next;
+    }
+    false
+}
+
 impl AudioFile {
     pub fn open_for_reading<P: AsRef<GuestPath>>(
         path: P,
@@ -82,7 +107,18 @@ impl AudioFile {
         // which is appropriate for the file. This is worked around here by
         // using temporary readers for checking if the file is the supported
         // format, then recreating the reader if that works.
-        if hound::WavReader::new(Cursor::new(&bytes)).is_ok() {
+        if let Ok(spec) = hound::WavReader::new(Cursor::new(&bytes)).map(|r| r.spec()) {
+            if !wav_data_is_complete(&bytes) {
+                return Err(AudioFileOpenError::FileDecodeError);
+            }
+            // Hound supports more linear PCM layouts than the rest of this
+            // module. Reject them here rather than exposing metadata or sample
+            // decoding paths that callers have not been written for.
+            if !matches!(spec.bits_per_sample, 8 | 16)
+                || spec.sample_format != hound::SampleFormat::Int
+            {
+                return Err(AudioFileOpenError::FileDecodeError);
+            }
             let reader = hound::WavReader::new(Cursor::new(bytes)).unwrap();
             Ok(AudioFile(AudioFileInner::Wave(reader)))
         // TODO: Real MP3/MP4/Non-linear PCM container handling. Currently we
@@ -105,10 +141,7 @@ impl AudioFile {
                     bits_per_sample,
                     sample_format,
                 } = wave_reader.spec();
-                // Hound supports unsigned 8-bit, signed 16-bit, signed 24-bit
-                // and floating-point 32-bit linear PCM. We should expose all of
-                // these eventually, but we should only expose formats we've
-                // tested.
+                // `read_from_vec` rejects layouts outside this invariant.
                 assert!(matches!(bits_per_sample, 8 | 16));
                 assert!(sample_format == hound::SampleFormat::Int);
 
@@ -258,5 +291,63 @@ impl AudioFile {
         assert!(bytes_per_packet != 0); // TODO
         self.byte_count() as f64 * frames_per_packet as f64
             / (bytes_per_packet as f64 * sample_rate)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wav_bytes(bits_per_sample: u16, sample_format: hound::SampleFormat) -> Vec<u8> {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 8000,
+            bits_per_sample,
+            sample_format,
+        };
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+            match sample_format {
+                hound::SampleFormat::Int => writer.write_sample(0i32).unwrap(),
+                hound::SampleFormat::Float => writer.write_sample(0.0f32).unwrap(),
+            }
+            writer.finalize().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn wav_reader_rejects_unsupported_formats_without_panicking() {
+        for (bits, float) in [(24, false), (32, true)] {
+            let format = if float {
+                hound::SampleFormat::Float
+            } else {
+                hound::SampleFormat::Int
+            };
+            assert!(AudioFile::read_from_vec(wav_bytes(bits, format)).is_err());
+        }
+    }
+
+    #[test]
+    fn wav_reader_rejects_a_data_chunk_past_the_file_end() {
+        let mut bytes = wav_bytes(16, hound::SampleFormat::Int);
+        let data = bytes.windows(4).position(|w| w == b"data").unwrap();
+        bytes[data + 4..data + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(AudioFile::read_from_vec(bytes).is_err());
+    }
+
+    #[test]
+    fn wav_chunk_parser_rejects_an_out_of_file_chunk_end() {
+        let mut bytes = wav_bytes(16, hound::SampleFormat::Int);
+        let data = bytes.windows(4).position(|w| w == b"data").unwrap();
+        let mut fact = Vec::new();
+        fact.extend(b"fact");
+        fact.extend(0xffffffd0u32.to_le_bytes());
+        fact.extend([0; 4]);
+        bytes.splice(data..data, fact);
+        let riff_size = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        assert!(!wav_data_is_complete(&bytes));
     }
 }

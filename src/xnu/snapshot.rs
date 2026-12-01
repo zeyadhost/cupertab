@@ -10,6 +10,7 @@
 //! The web page passes a saved state in as `DIR/restore.bin`, asks for one
 //! with `DIR/save`, and keeps it in the browser's own storage.
 
+use super::audio::SystemAudio;
 use super::iokit::{Entry, Prop, Registry, Surface, VSync};
 use super::lockdown::{Job, Launchd, Lockdownd, Service, Socket, Spawn, LAUNCHD};
 use super::mach::{Ipc, KObject, Port, PortNotification};
@@ -738,6 +739,7 @@ fn save(k: &mut Kernel) -> Vec<u8> {
     let before = w.out.len();
     (&k.ipc, &k.iokit).put(&mut w);
     LAUNCHD.with_borrow(|l| l.put(&mut w));
+    (k.audio.sounds(), k.audio.silent()).put(&mut w);
     log!(
         "snapshot: {} threads, {} ports, {} surfaces, overlay {count} entries ({} KiB), \
          kernel {} KiB",
@@ -806,6 +808,7 @@ fn restore(fw: Firmware, overlay: &Path, b: &[u8]) -> Result<Kernel, Box<Firmwar
     let shm_maps: Vec<ShmMap> = Get::get(&mut r);
     let (ipc, iokit) = <(Ipc, Registry)>::get(&mut r);
     let launchd = Launchd::get(&mut r);
+    let (audio_sounds, audio_silent) = <(HashMap<(u32, u32), String>, bool)>::get(&mut r);
     let bad = r.bad || !r.b.is_empty() || current >= threads.len();
     drop(r);
     let running = procs.iter().position(|p| p.0 == pid);
@@ -839,6 +842,7 @@ fn restore(fw: Firmware, overlay: &Path, b: &[u8]) -> Result<Kernel, Box<Firmwar
         shared_cache,
         vfs,
         ipc,
+        audio: SystemAudio::with_sounds(audio_sounds, audio_silent),
         iokit,
         threads,
         current,

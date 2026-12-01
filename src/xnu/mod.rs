@@ -633,7 +633,8 @@ impl Kernel {
         }
     }
 
-    /// Ends Mach receive rights and notification registrations owned by a process.
+    /// Ends Mach receive rights and notification registrations owned by a
+    /// process.
     fn retire_process_ipc(&mut self, pid: u32) {
         let empty: Vec<u32> = self
             .ipc

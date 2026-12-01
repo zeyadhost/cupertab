@@ -6,14 +6,17 @@
 //! Scripted input for testing firmware boots without a window.
 //!
 //! `TOUCHHLE_XNU_INPUT` is a comma-separated list of `seconds:action`, timed
-//! on the guest clock: `home`, `swipe` (slide to unlock), `tap:x:y` (in
-//! 0..1 screen units) or `dump:path` (the LCD's surface as a PPM).
+//! on the guest clock: `home`, `sleep`, `silent:on`, `silent:off`, `swipe`
+//! (slide to unlock), `tap:x:y` (in 0..1 screen units) or `dump:path` (the
+//! LCD's surface as a PPM).
 
 use super::iokit::TouchPhase;
 use super::{read_bytes, Kernel};
 
 pub enum Action {
     Home,
+    Sleep,
+    Silent(bool),
     Touch(TouchPhase, (f32, f32)),
     Dump(String),
 }
@@ -37,6 +40,8 @@ pub fn parse() -> Vec<(u64, Action)> {
         };
         match parts.get(1).copied() {
             Some("home") => out.push((t, Action::Home)),
+            Some("sleep") => out.push((t, Action::Sleep)),
+            Some("silent") => out.push((t, Action::Silent(parts.get(2).copied() == Some("on")))),
             Some("dump") => out.push((t, Action::Dump(parts[2..].join(":")))),
             Some("tap") => {
                 out.push((t, Action::Touch(TouchPhase::Down, (f(2), f(3)))));
@@ -84,6 +89,11 @@ impl Kernel {
                     self.hid_button(0x0c, 0x40, true);
                     self.hid_button(0x0c, 0x40, false);
                 }
+                Action::Sleep => {
+                    self.hid_button(0x0c, 0x30, true);
+                    self.hid_button(0x0c, 0x30, false);
+                }
+                Action::Silent(silent) => self.graphics_silent_switch(silent),
                 Action::Touch(phase, pos) => self.hid_touch(phase, pos),
                 Action::Dump(path) => self.dump_screen(&path),
             }

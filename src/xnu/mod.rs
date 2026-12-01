@@ -10,6 +10,7 @@
 //! This is separate from the rest of touchHLE, which reimplements the
 //! frameworks in Rust. Here, none of the guest code is reimplemented.
 
+mod audio;
 mod bsd;
 mod installd;
 mod iokit;
@@ -127,6 +128,7 @@ pub struct Kernel {
     shared_cache: Vec<u8>,
     pub vfs: vfs::Vfs,
     pub ipc: mach::Ipc,
+    pub audio: audio::SystemAudio,
     pub iokit: iokit::Registry,
     pub threads: Vec<Thread>,
     pub current: usize,
@@ -203,6 +205,7 @@ impl Kernel {
             vfs,
             iokit,
             ipc,
+            audio: Default::default(),
             threads: vec![Thread {
                 id: 0,
                 tid: 0,
@@ -636,6 +639,7 @@ impl Kernel {
     /// Ends Mach receive rights and notification registrations owned by a
     /// process.
     fn retire_process_ipc(&mut self, pid: u32) {
+        self.audio.retire_process(pid);
         let empty: Vec<u32> = self
             .ipc
             .notifications

@@ -317,12 +317,7 @@ impl Kernel {
             return Some(media_server_reply(msg, system_sound_port));
         }
         if obj == KObject::SystemSound {
-            return match id {
-                // One-way AudioServices set-active and play requests. No host
-                // audio is played by this stub.
-                24007 | 24010 if le(msg, 12) == 0 => None,
-                _ => r(MIG_BAD_ID),
-            };
+            return self.system_sound_msg(msg);
         }
         match id {
             // mach_port_allocate(task, right, &name)
@@ -924,8 +919,8 @@ impl Kernel {
         destination.queue.push_back((data, sender_pid, Vec::new()));
     }
 
-    #[cfg(target_os = "emscripten")]
     pub(super) fn graphics_silent_switch(&mut self, silent: bool) {
+        self.audio.set_silent(silent);
         // SpringBoard handles kGSEventRingerOff and kGSEventRingerOn.
         self.graphics_system_event(if silent { 1012 } else { 1013 }, 1, &[]);
     }
@@ -1064,7 +1059,7 @@ fn media_server_reply(msg: &[u8], system_sound_port: u32) -> Vec<u8> {
     const FIND_SUB_SERVER: u32 = 42000;
     const SYSTEM_SOUND: u32 = 1;
     // AudioToolbox retries this lookup on the caller's thread if it fails.
-    // Hand it the silent System Sound endpoint rather than leaving it waiting.
+    // Hand it the System Sound endpoint rather than leaving it waiting.
     if msg.len() == 36
         && le(msg, 0) & 0x80000000 == 0
         && le(msg, 20) == FIND_SUB_SERVER

@@ -49,6 +49,9 @@ pub const NOTE_REAP: u32 = 0x1000_0000;
 pub struct Kqueue {
     pub user: Vec<UserEvent>,
     pub proc_events: Vec<ProcEvent>,
+    /// Which filter may go first when both kinds are pending and the
+    /// caller's event list is too short for both.
+    pub proc_turn: bool,
 }
 
 impl Kqueue {

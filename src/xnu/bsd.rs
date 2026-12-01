@@ -1036,6 +1036,65 @@ pub fn syscall(k: &mut Kernel, num: u32, args_from: usize) -> Ret {
     }
 }
 
+fn collect_user_events(kq: &mut vfs::Kqueue, out: &mut Vec<[u32; 5]>, nevents: u32) {
+    const EVFILT_USER: i16 = -10;
+    const EV_ONESHOT: u16 = 0x10;
+    const EV_CLEAR: u16 = 0x20;
+    const EV_DISABLE: u16 = 0x8;
+    // Level-triggered events that were delivered go to the back, so a short
+    // event list still reaches every pending event of this filter in turn.
+    let mut keep = Vec::new();
+    let mut requeue = Vec::new();
+    for mut e in std::mem::take(&mut kq.user) {
+        if out.len() >= nevents as usize || !e.triggered || e.flags & EV_DISABLE != 0 {
+            keep.push(e);
+            continue;
+        }
+        out.push([e.ident, EVFILT_USER as u16 as u32, e.fflags, 0, e.udata]);
+        if e.flags & EV_ONESHOT != 0 {
+            continue;
+        }
+        if e.flags & EV_CLEAR != 0 {
+            e.fflags = 0;
+            e.triggered = false;
+            keep.push(e);
+        } else {
+            requeue.push(e);
+        }
+    }
+    keep.extend(requeue);
+    kq.user = keep;
+}
+
+fn collect_proc_events(kq: &mut vfs::Kqueue, out: &mut Vec<[u32; 5]>, nevents: u32) {
+    const EVFILT_PROC: i16 = -5;
+    const EV_ONESHOT: u16 = 0x10;
+    const EV_CLEAR: u16 = 0x20;
+    const EV_DISABLE: u16 = 0x8;
+    let mut keep = Vec::new();
+    let mut requeue = Vec::new();
+    for mut e in std::mem::take(&mut kq.proc_events) {
+        if out.len() >= nevents as usize || e.pending_fflags == 0 || e.flags & EV_DISABLE != 0 {
+            keep.push(e);
+            continue;
+        }
+        let filter_flags = EVFILT_PROC as u16 as u32 | (e.flags as u32) << 16;
+        out.push([e.ident, filter_flags, e.pending_fflags, e.data, e.udata]);
+        if e.flags & EV_ONESHOT != 0 {
+            continue;
+        }
+        if e.flags & EV_CLEAR != 0 {
+            e.pending_fflags = 0;
+            e.data = 0;
+            keep.push(e);
+        } else {
+            requeue.push(e);
+        }
+    }
+    keep.extend(requeue);
+    kq.proc_events = keep;
+}
+
 /// kevent(kq, changelist, nchanges, eventlist, nevents, timeout).
 ///
 /// `EVFILT_USER` events are tracked, and `EVFILT_PROC` reports process exec
@@ -1053,7 +1112,9 @@ fn kevent(k: &mut Kernel, args: &[u32; 8]) -> Ret {
     const EV_ONESHOT: u16 = 0x10;
     const EV_CLEAR: u16 = 0x20;
     const EV_RECEIPT: u16 = 0x40;
+    const EV_EOF: u16 = 0x8000;
     const EV_ERROR: u16 = 0x4000;
+    const ESRCH: u32 = 3;
     const NOTE_TRIGGER: u32 = 0x0100_0000;
     const NOTE_FFAND: u32 = 0x4000_0000;
     const NOTE_FFOR: u32 = 0x8000_0000;
@@ -1077,6 +1138,7 @@ fn kevent(k: &mut Kernel, args: &[u32; 8]) -> Ret {
             let (filter, flags) = (filter_flags as u16 as i16, (filter_flags >> 16) as u16);
             let fflags = read_u32(&k.mem, at + 8);
             let udata = read_u32(&k.mem, at + 16);
+            let mut receipt_data = 0;
             if filter == EVFILT_USER {
                 let pos = kq.user.iter().position(|e| e.ident == ident);
                 if flags & EV_DELETE != 0 {
@@ -1124,7 +1186,11 @@ fn kevent(k: &mut Kernel, args: &[u32; 8]) -> Ret {
                         kq.proc_events.remove(p);
                     }
                 } else if let Some(p) = pos.or_else(|| {
-                    (flags & EV_ADD != 0).then(|| {
+                    let process_exists = ident == k.pid || k.parked.contains_key(&ident);
+                    if flags & EV_ADD != 0 && flags & EV_DELETE == 0 && !process_exists {
+                        receipt_data = ESRCH;
+                    }
+                    (flags & EV_ADD != 0 && process_exists).then(|| {
                         kq.proc_events.push(vfs::ProcEvent {
                             ident,
                             udata,
@@ -1140,7 +1206,12 @@ fn kevent(k: &mut Kernel, args: &[u32; 8]) -> Ret {
                     if flags & EV_ADD != 0 {
                         e.udata = udata;
                         e.fflags = fflags;
-                        e.flags = flags & (EV_ONESHOT | EV_CLEAR);
+                        let terminal = if e.flags & EV_EOF != 0 {
+                            e.flags & (EV_EOF | EV_ONESHOT)
+                        } else {
+                            0
+                        };
+                        e.flags = (flags & (EV_ONESHOT | EV_CLEAR)) | terminal;
                         // Cupertab starts a process already execed, while a
                         // real spawn leaves a window for the launcher to
                         // register before exec. Report that existing state
@@ -1163,62 +1234,35 @@ fn kevent(k: &mut Kernel, args: &[u32; 8]) -> Ret {
                     ident,
                     filter_flags | (EV_ERROR as u32) << 16,
                     fflags,
-                    0,
+                    receipt_data,
                     udata,
                 ]);
             }
         }
         if out.is_empty() {
-            // Level-triggered events that were delivered go to the back, so
-            // a short event list still reaches every pending event in turn.
-            let mut keep = Vec::new();
-            let mut requeue = Vec::new();
-            for mut e in std::mem::take(&mut kq.user) {
-                if out.len() >= nevents as usize || !e.triggered || e.flags & EV_DISABLE != 0 {
-                    keep.push(e);
-                    continue;
-                }
-                let filter_flags = EVFILT_USER as u16 as u32;
-                out.push([e.ident, filter_flags, e.fflags, 0, e.udata]);
-                if e.flags & EV_ONESHOT != 0 {
-                    continue;
-                }
-                if e.flags & EV_CLEAR != 0 {
-                    e.fflags = 0;
-                    e.triggered = false;
-                    keep.push(e);
-                } else {
-                    requeue.push(e);
-                }
+            const EV_DISABLE: u16 = 0x8;
+            let user_pending = kq
+                .user
+                .iter()
+                .any(|e| e.triggered && e.flags & EV_DISABLE == 0);
+            let proc_pending = kq
+                .proc_events
+                .iter()
+                .any(|e| e.pending_fflags != 0 && e.flags & EV_DISABLE == 0);
+            let proc_first = if user_pending && proc_pending {
+                let first = kq.proc_turn;
+                kq.proc_turn = !kq.proc_turn;
+                first
+            } else {
+                proc_pending
+            };
+            if proc_first {
+                collect_proc_events(&mut kq, &mut out, nevents);
+                collect_user_events(&mut kq, &mut out, nevents);
+            } else {
+                collect_user_events(&mut kq, &mut out, nevents);
+                collect_proc_events(&mut kq, &mut out, nevents);
             }
-            keep.extend(requeue);
-            kq.user = keep;
-
-            let mut keep = Vec::new();
-            let mut requeue = Vec::new();
-            for mut e in std::mem::take(&mut kq.proc_events) {
-                if out.len() >= nevents as usize
-                    || e.pending_fflags == 0
-                    || e.flags & EV_DISABLE != 0
-                {
-                    keep.push(e);
-                    continue;
-                }
-                let filter_flags = EVFILT_PROC as u16 as u32 | (e.flags as u32) << 16;
-                out.push([e.ident, filter_flags, e.pending_fflags, e.data, e.udata]);
-                if e.flags & EV_ONESHOT != 0 {
-                    continue;
-                }
-                if e.flags & EV_CLEAR != 0 {
-                    e.pending_fflags = 0;
-                    e.data = 0;
-                    keep.push(e);
-                } else {
-                    requeue.push(e);
-                }
-            }
-            keep.extend(requeue);
-            kq.proc_events = keep;
         }
     }
     if !out.is_empty() || nevents == 0 {

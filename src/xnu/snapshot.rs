@@ -304,7 +304,7 @@ snap_struct!(CpuContext: regs, extregs, cpsr, fpscr);
 snap_struct!(Region: size, prot, tag);
 snap_struct!(VmMap: regions, low, high);
 snap_struct!(Shm: data);
-snap_struct!(Kqueue: user, proc_events);
+snap_struct!(Kqueue: user, proc_events, proc_turn);
 snap_struct!(UserEvent: ident, udata, fflags, flags, triggered);
 snap_struct!(ProcEvent: ident, udata, fflags, flags, pending_fflags, data);
 snap_struct!(ShmMap: pid, addr, len, refs, shm);

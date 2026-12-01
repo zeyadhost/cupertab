@@ -282,9 +282,14 @@ impl MachO {
                         || (arch.cpusubtype == fallback && best_type != Some(preferred))
                         || best_type.is_none()
                     {
-                        best_subslice = Some(
-                            &bytes[arch.offset as usize..arch.offset as usize + arch.size as usize],
-                        );
+                        let start = arch.offset as usize;
+                        let Some(end) = start.checked_add(arch.size as usize) else {
+                            continue;
+                        };
+                        if end > bytes.len() {
+                            continue;
+                        }
+                        best_subslice = Some(&bytes[start..end]);
                         best_type = Some(arch.cpusubtype);
                     }
                 }
@@ -399,9 +404,18 @@ impl MachO {
                         // segment should be filled with zeroes. We are assuming
                         // the memory is already zeroed!
                         if filesize > 0 {
-                            assert!(filesize <= vmsize);
+                            if filesize > vmsize {
+                                return Err("Mach-O segment file size exceeds its memory size");
+                            }
+                            let start = fileoff;
+                            let Some(end) = start.checked_add(filesize as usize) else {
+                                return Err("Mach-O segment extends beyond the end of the file");
+                            };
+                            if end > bytes.len() {
+                                return Err("Mach-O segment extends beyond the end of the file");
+                            }
 
-                            let src = &bytes[fileoff..][..filesize as usize];
+                            let src = &bytes[start..end];
                             let dst =
                                 into_mem.bytes_at_mut(Ptr::from_bits(vmaddr + slide), filesize);
                             dst.copy_from_slice(src);
@@ -725,5 +739,55 @@ impl MachO {
     /// Get a section by its name (`&str`) or type ([SectionType]).
     pub fn get_section<P: SectionPredicate>(&self, by: P) -> Option<&Section> {
         self.sections.iter().find(|section| by.test(section))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn macho_with_segment(fileoff: u32, filesize: u32, len: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; len.max(28 + 56)];
+        let put = |bytes: &mut [u8], at: usize, value: u32| {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put(&mut bytes, 0, 0xfeedface); // MH_MAGIC
+        put(&mut bytes, 4, mach_object::CPU_TYPE_ARM as u32);
+        put(&mut bytes, 8, mach_object::CPU_SUBTYPE_ARM_V6 as u32);
+        put(&mut bytes, 12, mach_object::MH_EXECUTE);
+        put(&mut bytes, 16, 1); // one load command
+        put(&mut bytes, 20, 56); // sizeofcmds
+        put(&mut bytes, 28, mach_object::LC_SEGMENT);
+        put(&mut bytes, 32, 56);
+        bytes[36..42].copy_from_slice(b"__TEXT");
+        put(&mut bytes, 52, 0x1000); // vmaddr
+        put(&mut bytes, 56, filesize.max(1)); // vmsize
+        put(&mut bytes, 60, fileoff);
+        put(&mut bytes, 64, filesize);
+        put(&mut bytes, 68, 5); // maxprot
+        put(&mut bytes, 72, 5); // initprot
+        bytes
+    }
+
+    #[test]
+    fn segment_extending_past_file_end_is_an_error_not_a_panic() {
+        let bytes = macho_with_segment(100, 200, 150);
+        let mut mem = Mem::new();
+        assert!(matches!(
+            MachO::load_from_bytes(&bytes, &mut mem, "test".into(), 0),
+            Err("Mach-O segment extends beyond the end of the file")
+        ));
+    }
+
+    #[test]
+    fn segment_file_size_larger_than_vm_size_is_an_error_not_a_panic() {
+        let bytes = macho_with_segment(100, 200, 300);
+        let mut bytes = bytes;
+        bytes[56..60].copy_from_slice(&100u32.to_le_bytes());
+        let mut mem = Mem::new();
+        assert!(matches!(
+            MachO::load_from_bytes(&bytes, &mut mem, "test".into(), 0),
+            Err("Mach-O segment file size exceeds its memory size")
+        ));
     }
 }

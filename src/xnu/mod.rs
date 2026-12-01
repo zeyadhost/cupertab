@@ -556,6 +556,7 @@ impl Kernel {
         }
         let app_bundle_id = lockdown::running_app_bundle_id(pid);
         self.retire_process_services(pid);
+        self.retire_process_ipc(pid);
         for port in self.process_ports(pid) {
             self.port_died(port);
         }
@@ -578,6 +579,7 @@ impl Kernel {
             t.exited = true;
         }
         self.retire_process_services(pid);
+        self.retire_process_ipc(pid);
         for port in self.process_ports(pid) {
             self.port_died(port);
         }
@@ -628,6 +630,34 @@ impl Kernel {
             Some(self.ipc.task_port)
         } else {
             self.parked.get(&pid).map(|p| p.task_port)
+        }
+    }
+
+    /// Ends Mach receive rights and notification registrations owned by a process.
+    fn retire_process_ipc(&mut self, pid: u32) {
+        let empty: Vec<u32> = self
+            .ipc
+            .notifications
+            .iter_mut()
+            .filter_map(|(port, watches)| {
+                watches.retain(|watch| watch.owner != pid);
+                watches.is_empty().then_some(*port)
+            })
+            .collect();
+        for port in empty {
+            self.ipc.notifications.remove(&port);
+        }
+
+        let ports: Vec<u32> = self
+            .ipc
+            .ports
+            .iter()
+            .filter_map(|(&port, p)| (p.owner == Some(pid)).then_some(port))
+            .collect();
+        for port in ports {
+            self.port_died(port);
+            self.ipc.ports.remove(&port);
+            self.ipc.timers.remove(&port);
         }
     }
 

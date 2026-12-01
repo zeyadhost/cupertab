@@ -1211,7 +1211,7 @@ fn kevent(k: &mut Kernel, args: &[u32; 8]) -> Ret {
                         } else {
                             0
                         };
-                        e.flags = (flags & (EV_ONESHOT | EV_CLEAR)) | terminal;
+                        e.flags = ((flags | EV_CLEAR) & (EV_ONESHOT | EV_CLEAR)) | terminal;
                         // Cupertab starts a process already execed, while a
                         // real spawn leaves a window for the launcher to
                         // register before exec. Report that existing state

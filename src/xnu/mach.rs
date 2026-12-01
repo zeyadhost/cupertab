@@ -329,7 +329,11 @@ impl Kernel {
             3204 => {
                 let right = arg(0);
                 let name = self.ipc.new_port();
-                self.ipc.ports.get_mut(&name).unwrap().owner = Some(self.pid);
+                let owner = match obj {
+                    KObject::Task(pid) => pid,
+                    _ => self.pid,
+                };
+                self.ipc.ports.get_mut(&name).unwrap().owner = Some(owner);
                 if right == 3 {
                     self.ipc.ports.get_mut(&name).unwrap().is_set = true;
                 }

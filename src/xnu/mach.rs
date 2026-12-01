@@ -12,7 +12,7 @@ use super::bsd::Ret;
 use super::vm::Prot;
 use super::{read_bytes, read_u32, write_bytes, write_u32, Block, Kernel};
 use crate::mem::Ptr;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub const KERN_SUCCESS: u32 = 0;
 pub const KERN_INVALID_ADDRESS: u32 = 1;
@@ -59,6 +59,8 @@ pub enum KObject {
 #[derive(Debug, Default)]
 pub struct Port {
     pub kobject: Option<KObject>,
+    /// Process holding the receive right, or `None` for kernel-owned ports.
+    pub owner: Option<u32>,
     /// Queued messages and the PID of each one's sender.
     /// Messages with their sender's PID and the contents of their
     /// out-of-line descriptors, copied when they were sent.
@@ -88,6 +90,8 @@ pub struct Ipc {
     pub service_owners: HashMap<String, u32>,
     /// mach_port_request_notification registrations, by watched port.
     pub notifications: HashMap<u32, Vec<PortNotification>>,
+    /// Ports whose death has already happened. Names are never reused.
+    pub dead_ports: HashSet<u32>,
     /// Missing services already reported, so repeated look-ups stay quiet.
     pub missing_services: std::collections::HashSet<String>,
     /// mk_timer ports and their armed deadlines (absolute time).
@@ -106,6 +110,7 @@ impl Ipc {
             services: HashMap::new(),
             service_owners: HashMap::new(),
             notifications: HashMap::new(),
+            dead_ports: HashSet::new(),
             missing_services: Default::default(),
             timers: HashMap::new(),
             notifyd: Default::default(),
@@ -271,6 +276,9 @@ impl Kernel {
 
     /// Handles a MIG request to a kernel object. Returns the reply message.
     fn kernel_msg(&mut self, obj: KObject, msg: &[u8]) -> Option<Vec<u8>> {
+        if msg.len() < 24 {
+            return None;
+        }
         let id = le(msg, 20);
         // Port descriptors of complex messages come before the NDR record.
         let descs = if le(msg, 0) & 0x80000000 != 0 {
@@ -278,6 +286,9 @@ impl Kernel {
         } else {
             0
         };
+        if msg.len() < 24 + descs {
+            return Some(reply(msg, &[KERN_INVALID_ARGUMENT], &[]));
+        }
         // The guest sizes the request, so a word past its end reads as 0.
         let body = msg.get(24 + descs..).unwrap_or(&[]);
         let arg = |i: usize| body.get(8 + 4 * i..12 + 4 * i).map_or(0, |b| le(b, 0));
@@ -318,6 +329,7 @@ impl Kernel {
             3204 => {
                 let right = arg(0);
                 let name = self.ipc.new_port();
+                self.ipc.ports.get_mut(&name).unwrap().owner = Some(self.pid);
                 if right == 3 {
                     self.ipc.ports.get_mut(&name).unwrap().is_set = true;
                 }
@@ -378,30 +390,10 @@ impl Kernel {
                 const MACH_NOTIFY_DEAD_NAME: u32 = 72;
                 // As in the other kernelrpc MIG requests, the target task is
                 // implicit in user-space messages.
-                let (name, msgid) = (arg(0), arg(1));
+                let (name, msgid, sync) = (arg(0), arg(1), arg(2));
                 let notify = if descs != 0 { le(msg, 28) } else { arg(3) };
                 if msgid == MACH_NOTIFY_DEAD_NAME {
-                    let empty = if notify == 0 {
-                        if let Some(watches) = self.ipc.notifications.get_mut(&name) {
-                            watches.retain(|watch| watch.owner != self.pid);
-                        }
-                        self.ipc
-                            .notifications
-                            .get(&name)
-                            .is_some_and(|watches| watches.is_empty())
-                    } else {
-                        let watches = self.ipc.notifications.entry(name).or_default();
-                        watches.retain(|watch| watch.owner != self.pid);
-                        watches.push(PortNotification {
-                            owner: self.pid,
-                            msgid,
-                            notify,
-                        });
-                        false
-                    };
-                    if empty {
-                        self.ipc.notifications.remove(&name);
-                    }
+                    self.register_dead_name(name, msgid, sync, notify);
                 }
                 Some(reply(msg, &[], &[(0, MACH_MSG_TYPE_PORT_SEND_ONCE)]))
             }
@@ -746,6 +738,9 @@ impl Kernel {
                 }
                 return Some(MACH_SEND_INVALID_DEST);
             };
+            if self.ipc.dead_ports.contains(&remote) {
+                return Some(MACH_SEND_INVALID_DEST);
+            }
             let mut data = request.to_vec();
             let bits = le(&data, 0);
             // MIG clients leave msgh_size to the kernel, which sets it from
@@ -810,21 +805,54 @@ impl Kernel {
         Some(KERN_SUCCESS)
     }
 
+    fn send_dead_name(&mut self, port: u32, msgid: u32, notify: u32) {
+        let mut data = Vec::with_capacity(36);
+        for w in [0, 36, 0, notify, 0, msgid] {
+            data.extend(w.to_le_bytes());
+        }
+        data.extend([0, 0, 0, 0, 1, 0, 0, 0]);
+        data.extend(port.to_le_bytes());
+        if let Some(p) = self.ipc.ports.get_mut(&notify) {
+            p.queue.push_back((data, 0, Vec::new()));
+        }
+    }
+
+    fn register_dead_name(&mut self, name: u32, msgid: u32, sync: u32, notify: u32) {
+        if notify == 0 {
+            if let Some(watches) = self.ipc.notifications.get_mut(&name) {
+                watches.retain(|watch| watch.owner != self.pid);
+            }
+            if self
+                .ipc
+                .notifications
+                .get(&name)
+                .is_some_and(|watches| watches.is_empty())
+            {
+                self.ipc.notifications.remove(&name);
+            }
+            return;
+        }
+        if sync != 0 && self.ipc.dead_ports.contains(&name) {
+            self.send_dead_name(name, msgid, notify);
+            return;
+        }
+        let watches = self.ipc.notifications.entry(name).or_default();
+        watches.retain(|watch| watch.owner != self.pid);
+        watches.push(PortNotification {
+            owner: self.pid,
+            msgid,
+            notify,
+        });
+    }
+
     /// Delivers dead-name notifications for a port that no longer exists.
     pub(super) fn port_died(&mut self, port: u32) {
+        self.ipc.dead_ports.insert(port);
         let Some(requests) = self.ipc.notifications.remove(&port) else {
             return;
         };
         for request in requests {
-            let mut data = Vec::with_capacity(36);
-            for w in [0, 36, 0, request.notify, 0, request.msgid] {
-                data.extend(w.to_le_bytes());
-            }
-            data.extend([0, 0, 0, 0, 1, 0, 0, 0]);
-            data.extend(port.to_le_bytes());
-            if let Some(p) = self.ipc.ports.get_mut(&request.notify) {
-                p.queue.push_back((data, 0, Vec::new()));
-            }
+            self.send_dead_name(port, request.msgid, request.notify);
         }
     }
 
@@ -1125,6 +1153,7 @@ pub fn bootstrap_msg(k: &mut Kernel, msg: &[u8]) -> Option<Vec<u8>> {
             let port = *k.ipc.services.entry(name.clone()).or_insert(0);
             let port = if port == 0 {
                 let p = k.ipc.new_port();
+                k.ipc.ports.get_mut(&p).unwrap().owner = Some(k.pid);
                 k.ipc.services.insert(name.clone(), p);
                 k.ipc.service_owners.insert(name.clone(), k.pid);
                 p
@@ -1139,6 +1168,9 @@ pub fn bootstrap_msg(k: &mut Kernel, msg: &[u8]) -> Option<Vec<u8>> {
         // bootstrap_register(name, service_port)
         403 => {
             const BOOTSTRAP_NAME_IN_USE: u32 = 1101;
+            if msg.len() < 32 {
+                return Some(reply(msg, &[KERN_INVALID_ARGUMENT], &[]));
+            }
             let port = le(msg, 28);
             if k.trace {
                 log!("xnu: bootstrap_register({name:?}, {port:#x})");
@@ -1199,7 +1231,11 @@ pub fn trap(k: &mut Kernel, num: u32) -> Option<u32> {
             k.cpu.regs_mut()[1] = (t >> 32) as u32;
             Some(t as u32)
         }
-        26 => Some(k.ipc.new_port()),          // mach_reply_port
+        26 => {
+            let port = k.ipc.new_port();
+            k.ipc.ports.get_mut(&port).unwrap().owner = Some(k.pid);
+            Some(port)
+        }
         27 => Some(k.threads[k.current].port), // thread_self_trap
         28 => Some(k.ipc.task_port),           // task_self_trap
         // task_name_for_pid, task_for_pid(target_tport, pid, *t)
@@ -1262,29 +1298,10 @@ pub fn trap(k: &mut Kernel, num: u32) -> Option<u32> {
         // to report. PIDs are never reused, so registrations can stay simple.
         77 => {
             const MACH_NOTIFY_DEAD_NAME: u32 = 72;
-            let (name, msgid, notify, previous) = (k.arg(1), k.arg(2), k.arg(4), k.arg(6));
+            let (name, msgid, sync, notify, previous) =
+                (k.arg(1), k.arg(2), k.arg(3), k.arg(4), k.arg(6));
             if msgid == MACH_NOTIFY_DEAD_NAME {
-                let empty = if notify == 0 {
-                    if let Some(watches) = k.ipc.notifications.get_mut(&name) {
-                        watches.retain(|watch| watch.owner != k.pid);
-                    }
-                    k.ipc
-                        .notifications
-                        .get(&name)
-                        .is_some_and(|watches| watches.is_empty())
-                } else {
-                    let watches = k.ipc.notifications.entry(name).or_default();
-                    watches.retain(|watch| watch.owner != k.pid);
-                    watches.push(PortNotification {
-                        owner: k.pid,
-                        msgid,
-                        notify,
-                    });
-                    false
-                };
-                if empty {
-                    k.ipc.notifications.remove(&name);
-                }
+                k.register_dead_name(name, msgid, sync, notify);
             }
             if previous != 0 {
                 write_u32(&mut k.mem, previous, 0);
@@ -1294,6 +1311,7 @@ pub fn trap(k: &mut Kernel, num: u32) -> Option<u32> {
         // mk_timer_create
         91 => {
             let port = k.ipc.new_port();
+            k.ipc.ports.get_mut(&port).unwrap().owner = Some(k.pid);
             k.ipc.timers.insert(port, None);
             Some(port)
         }

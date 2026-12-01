@@ -631,20 +631,27 @@ impl Kernel {
         }
     }
 
-    /// Removes bootstrap services whose receive owner exited.
+    /// Removes bootstrap services whose binding or receive owner exited.
     fn retire_process_services(&mut self, pid: u32) {
         let names: Vec<String> = self
             .ipc
-            .service_owners
+            .services
             .iter()
-            .filter(|(_, owner)| **owner == pid)
+            .filter(|(name, port)| {
+                self.ipc.service_owners.get(*name) == Some(&pid)
+                    || self.ipc.ports.get(*port).and_then(|port| port.owner) == Some(pid)
+            })
             .map(|(name, _)| name.clone())
             .collect();
         for name in names {
             self.ipc.service_owners.remove(&name);
             if let Some(port) = self.ipc.services.remove(&name) {
-                self.port_died(port);
-                self.ipc.ports.remove(&port);
+                let receive_owner_died =
+                    self.ipc.ports.get(&port).and_then(|port| port.owner) == Some(pid);
+                if receive_owner_died {
+                    self.port_died(port);
+                    self.ipc.ports.remove(&port);
+                }
             }
         }
     }
@@ -684,6 +691,7 @@ impl Kernel {
             }
             for name in job.mach_services {
                 let port = self.ipc.new_port();
+                self.ipc.ports.get_mut(&port).unwrap().owner = Some(job.pid);
                 self.ipc.services.insert(name.clone(), port);
                 self.ipc.service_owners.insert(name, job.pid);
             }
@@ -732,6 +740,14 @@ impl Kernel {
         {
             for name in names.keys() {
                 self.ipc.service_owners.insert(name.clone(), pid);
+                if let Some(port) = self
+                    .ipc
+                    .services
+                    .get(name)
+                    .and_then(|port| self.ipc.ports.get_mut(port))
+                {
+                    port.owner = Some(pid);
+                }
             }
         }
         if let Err(e) = self.spawn_process(pid, &program, args, Vec::new()) {

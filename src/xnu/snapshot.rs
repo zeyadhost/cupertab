@@ -12,9 +12,9 @@
 
 use super::iokit::{Entry, Prop, Registry, Surface, VSync};
 use super::lockdown::{Job, Launchd, Lockdownd, Service, Socket, Spawn, LAUNCHD};
-use super::mach::{Ipc, KObject, Port};
+use super::mach::{Ipc, KObject, Port, PortNotification};
 use super::notifyd::{Delivery, Notifyd, Registration};
-use super::vfs::{FileKind, Kqueue, OpenFile, Shm, ShmMap, UserEvent, Vfs};
+use super::vfs::{FileKind, Kqueue, OpenFile, ProcEvent, Shm, ShmMap, UserEvent, Vfs};
 use super::vm::{Prot, Region, VmMap};
 use super::{Block, Kernel, Parked, Thread};
 use crate::cpu::{Cpu, CpuContext};
@@ -304,12 +304,14 @@ snap_struct!(CpuContext: regs, extregs, cpsr, fpscr);
 snap_struct!(Region: size, prot, tag);
 snap_struct!(VmMap: regions, low, high);
 snap_struct!(Shm: data);
-snap_struct!(Kqueue: user);
+snap_struct!(Kqueue: user, proc_events, proc_turn);
 snap_struct!(UserEvent: ident, udata, fflags, flags, triggered);
+snap_struct!(ProcEvent: ident, udata, fflags, flags, pending_fflags, data);
 snap_struct!(ShmMap: pid, addr, len, refs, shm);
-snap_struct!(Port: kobject, queue, sets, is_set);
+snap_struct!(Port: kobject, owner, queue, sets, is_set);
+snap_struct!(PortNotification: owner, msgid, notify);
 snap_struct!(Ipc: ports, next_name, task_port, host_port, bootstrap_port, services,
-    missing_services, timers, notifyd);
+    service_owners, notifications, dead_ports, missing_services, timers, notifyd);
 snap_struct!(Notifyd: states, tokens, next_token, slots, shm);
 snap_struct!(Registration: name, delivery);
 snap_struct!(Entry: name, class, parent, children, props);
@@ -319,9 +321,9 @@ snap_struct!(VSync: port, callback, refcon, next);
 snap_struct!(Registry: entries, surfaces, presented_surface, lcd_owner, mbx_command_buffer,
     mbx_handles, next_mbx_handle, notify_ports, vsyncs, hid_queues);
 snap_struct!(Socket: service, rx, tx);
-snap_struct!(Job: label, pid, exit);
+snap_struct!(Job: label, bundle_id, pid, exit);
 snap_struct!(Spawn: label, pid, program, args, env, mach_services);
-snap_struct!(Launchd: jobs, spawns, kills, next_pid);
+snap_struct!(Launchd: jobs, bundle_ids, spawns, kills, next_pid);
 snap_struct!(Thread: id, tid, port, context, tls, blocked, exited, pid);
 
 impl Put for Prot {
@@ -856,7 +858,17 @@ fn restore(fw: Firmware, overlay: &Path, b: &[u8]) -> Result<Kernel, Box<Firmwar
         next_tid,
         pid,
         parked: procs.into_iter().collect(),
-        test_input: Vec::new(),
+        test_input: {
+            let mut input = super::testinput::parse();
+            // Scripted input is timed from boot. Keep a script's relative
+            // steps intact when a restore begins after its first timestamp.
+            if let Some(first) = input.last().map(|s| s.0).filter(|&t| t < now) {
+                for step in &mut input {
+                    step.0 += now - first;
+                }
+            }
+            input
+        },
         graphics_input_target: None,
     })
 }

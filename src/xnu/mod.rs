@@ -544,6 +544,7 @@ impl Kernel {
             pid,
         });
         log!("xnu: started {exe_path} as pid {pid}");
+        self.note_proc_event(pid, vfs::NOTE_EXEC, 0);
         Ok(())
     }
 
@@ -553,7 +554,17 @@ impl Kernel {
         for t in self.threads.iter_mut().filter(|t| t.pid == pid) {
             t.exited = true;
         }
+        let app_bundle_id = lockdown::running_app_bundle_id(pid);
+        self.retire_process_services(pid);
+        self.retire_process_ipc(pid);
+        for port in self.process_ports(pid) {
+            self.port_died(port);
+        }
         lockdown::job_exited(pid, status);
+        self.note_proc_event(pid, vfs::NOTE_EXIT, 0);
+        if let Some(bundle_id) = app_bundle_id {
+            self.graphics_application_exit(pid, &bundle_id);
+        }
         log!("xnu: pid {pid} exited with status {status}");
     }
 
@@ -567,9 +578,42 @@ impl Kernel {
         for t in self.threads.iter_mut().filter(|t| t.pid == pid) {
             t.exited = true;
         }
+        self.retire_process_services(pid);
+        self.retire_process_ipc(pid);
+        for port in self.process_ports(pid) {
+            self.port_died(port);
+        }
         self.parked.remove(&pid);
+        let app_bundle_id = lockdown::running_app_bundle_id(pid);
         lockdown::job_exited(pid, 9);
+        self.note_proc_event(pid, vfs::NOTE_EXIT, 0);
+        if let Some(bundle_id) = app_bundle_id {
+            self.graphics_application_exit(pid, &bundle_id);
+        }
         log!("xnu: killed pid {pid} to free memory");
+    }
+
+    /// Reports a process event to every kqueue registered for it.
+    fn note_proc_event(&mut self, pid: u32, fflags: u32, data: u32) {
+        let mut queues = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut collect = |fds: &std::collections::HashMap<u32, vfs::OpenFile>| {
+            for file in fds.values() {
+                if let vfs::FileKind::Kqueue(kq) = &file.kind {
+                    let ptr = std::rc::Rc::as_ptr(kq) as usize;
+                    if seen.insert(ptr) {
+                        queues.push(kq.clone());
+                    }
+                }
+            }
+        };
+        collect(&self.vfs.fds);
+        for parked in self.parked.values() {
+            collect(&parked.fds);
+        }
+        for kq in queues {
+            kq.borrow_mut().note_proc(pid, fflags, data);
+        }
     }
 
     /// A process's memory, whether or not it is the running one.
@@ -587,6 +631,77 @@ impl Kernel {
         } else {
             self.parked.get(&pid).map(|p| p.task_port)
         }
+    }
+
+    /// Ends Mach receive rights and notification registrations owned by a
+    /// process.
+    fn retire_process_ipc(&mut self, pid: u32) {
+        let empty: Vec<u32> = self
+            .ipc
+            .notifications
+            .iter_mut()
+            .filter_map(|(port, watches)| {
+                watches.retain(|watch| watch.owner != pid);
+                watches.is_empty().then_some(*port)
+            })
+            .collect();
+        for port in empty {
+            self.ipc.notifications.remove(&port);
+        }
+
+        let ports: Vec<u32> = self
+            .ipc
+            .ports
+            .iter()
+            .filter_map(|(&port, p)| (p.owner == Some(pid)).then_some(port))
+            .collect();
+        for port in ports {
+            self.port_died(port);
+            self.ipc.ports.remove(&port);
+            self.ipc.timers.remove(&port);
+        }
+    }
+
+    /// Removes bootstrap services whose binding or receive owner exited.
+    fn retire_process_services(&mut self, pid: u32) {
+        let names: Vec<String> = self
+            .ipc
+            .services
+            .iter()
+            .filter(|(name, port)| {
+                self.ipc.service_owners.get(*name) == Some(&pid)
+                    || self.ipc.ports.get(*port).and_then(|port| port.owner) == Some(pid)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in names {
+            self.ipc.service_owners.remove(&name);
+            if let Some(port) = self.ipc.services.remove(&name) {
+                let receive_owner_died =
+                    self.ipc.ports.get(&port).and_then(|port| port.owner) == Some(pid);
+                if receive_owner_died {
+                    self.port_died(port);
+                    self.ipc.ports.remove(&port);
+                }
+            }
+        }
+    }
+
+    /// Kernel object ports whose lifetime is tied to a process.
+    fn process_ports(&self, pid: u32) -> Vec<u32> {
+        self.ipc
+            .ports
+            .iter()
+            .filter_map(|(&port, p)| match p.kobject {
+                Some(mach::KObject::Task(p)) if p == pid => Some(port),
+                Some(mach::KObject::Thread(idx))
+                    if self.threads.get(idx as usize).is_some_and(|t| t.pid == pid) =>
+                {
+                    Some(port)
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Starts the jobs submitted to launchd since the last call, creating
@@ -607,7 +722,9 @@ impl Kernel {
             }
             for name in job.mach_services {
                 let port = self.ipc.new_port();
-                self.ipc.services.insert(name, port);
+                self.ipc.ports.get_mut(&port).unwrap().owner = Some(job.pid);
+                self.ipc.services.insert(name.clone(), port);
+                self.ipc.service_owners.insert(name, job.pid);
             }
             if let Err(e) = self.spawn_process(job.pid, &job.program, job.args, job.env) {
                 log!("xnu: couldn't start {}: {e}", job.label);
@@ -648,6 +765,22 @@ impl Kernel {
             self.ipc.services.insert(name.clone(), port);
         }
         let pid = lockdown::submit_job(service);
+        if let Some(names) = job
+            .get("MachServices")
+            .and_then(plist::Value::as_dictionary)
+        {
+            for name in names.keys() {
+                self.ipc.service_owners.insert(name.clone(), pid);
+                if let Some(port) = self
+                    .ipc
+                    .services
+                    .get(name)
+                    .and_then(|port| self.ipc.ports.get_mut(port))
+                {
+                    port.owner = Some(pid);
+                }
+            }
+        }
         if let Err(e) = self.spawn_process(pid, &program, args, Vec::new()) {
             log!("xnu: couldn't start {service}: {e}");
             lockdown::job_exited(pid, 1);

@@ -1225,16 +1225,18 @@ fn surface_method(
         // Create, from the serialized property dictionary.
         0 => {
             let dict = String::from_utf8_lossy(inband);
-            let width = dict_int(&dict, "IOSurfaceWidth")?;
-            let height = dict_int(&dict, "IOSurfaceHeight")?;
-            let bytes_per_element = dict_int(&dict, "IOSurfaceBytesPerElement").unwrap_or(4);
-            let bytes_per_row = dict_int(&dict, "IOSurfaceBytesPerRow")
+            let int_prop = |key: &str| dict_int(&dict, key);
+            // Compressed-image and memory-region surfaces can omit dimensions.
+            let width = int_prop("IOSurfaceWidth").unwrap_or(0);
+            let height = int_prop("IOSurfaceHeight").unwrap_or(0);
+            let bytes_per_element = int_prop("IOSurfaceBytesPerElement").unwrap_or(4);
+            let bytes_per_row = int_prop("IOSurfaceBytesPerRow")
                 .unwrap_or(width * bytes_per_element)
                 .next_multiple_of(16);
-            let alloc_size = dict_int(&dict, "IOSurfaceAllocSize")
+            let alloc_size = int_prop("IOSurfaceAllocSize")
                 .unwrap_or(0)
                 .max(bytes_per_row.checked_mul(height)?);
-            let pixel_format = dict_int(&dict, "IOSurfacePixelFormat").unwrap_or(0);
+            let pixel_format = int_prop("IOSurfacePixelFormat").unwrap_or(0);
             let pages = alloc_size.checked_add(0xfff)? & !0xfff;
             let addr = k.vm_allocate(0, pages + 0x1000, 0, 1, "IOSurface")?;
             let surface = Surface {
@@ -1263,8 +1265,9 @@ fn surface_method(
                 limits.iter().flat_map(|v| v.to_le_bytes()).collect(),
             )
         }
-        // Release, lock and unlock: the memory stays mapped and coherent.
-        1..=3 => (Vec::new(), Vec::new()),
+        // Release, lock, unlock and use-count changes: the memory stays
+        // mapped and coherent for the emulator's lifetime.
+        1..=3 | 17 | 18 => (Vec::new(), Vec::new()),
         // Look up by ID.
         6 => {
             let id = surface_id()?;

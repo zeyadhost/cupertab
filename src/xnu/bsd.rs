@@ -1249,7 +1249,7 @@ fn kevent(k: &mut Kernel, args: &[u32; 8]) -> Ret {
                 .proc_events
                 .iter()
                 .any(|e| e.pending_fflags != 0 && e.flags & EV_DISABLE == 0);
-            let proc_first = if user_pending && proc_pending {
+            let proc_first = if user_pending && proc_pending && nevents != 0 {
                 let first = kq.proc_turn;
                 kq.proc_turn = !kq.proc_turn;
                 first

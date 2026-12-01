@@ -105,17 +105,10 @@ impl AudioFile {
                     bits_per_sample,
                     sample_format,
                 } = wave_reader.spec();
-                // Hound supports unsigned 8-bit, signed 16-bit, signed 24-bit
-                // and floating-point 32-bit linear PCM. We should expose all of
-                // these eventually, but we should only expose formats we've
-                // tested.
-                assert!(matches!(bits_per_sample, 8 | 16));
-                assert!(sample_format == hound::SampleFormat::Int);
-
                 AudioDescription {
                     sample_rate: sample_rate.into(),
                     format: AudioFormat::LinearPcm {
-                        is_float: false,
+                        is_float: sample_format == hound::SampleFormat::Float,
                         is_little_endian: true,
                     },
                     bytes_per_packet: u32::from(channels * bits_per_sample / 8),
@@ -258,5 +251,47 @@ impl AudioFile {
         assert!(bytes_per_packet != 0); // TODO
         self.byte_count() as f64 * frames_per_packet as f64
             / (bytes_per_packet as f64 * sample_rate)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wav_bytes(bits_per_sample: u16, sample_format: hound::SampleFormat) -> Vec<u8> {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 8000,
+            bits_per_sample,
+            sample_format,
+        };
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+            match sample_format {
+                hound::SampleFormat::Int => writer.write_sample(0i32).unwrap(),
+                hound::SampleFormat::Float => writer.write_sample(0.0f32).unwrap(),
+            }
+            writer.finalize().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn wav_description_exposes_unsupported_formats_without_panicking() {
+        for (bits, float) in [(24, false), (32, true)] {
+            let format = if float {
+                hound::SampleFormat::Float
+            } else {
+                hound::SampleFormat::Int
+            };
+            let audio = AudioFile::read_from_vec(wav_bytes(bits, format)).unwrap();
+            let desc = audio.audio_description();
+            assert_eq!(desc.bits_per_channel, u32::from(bits));
+            assert!(matches!(
+                desc.format,
+                AudioFormat::LinearPcm { is_float, .. } if is_float == float
+            ));
+        }
     }
 }

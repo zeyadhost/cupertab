@@ -381,6 +381,7 @@ impl Put for KObject {
             KObject::Installd => 10u8.put(w),
             KObject::MediaServer { system_sound_port } => (11u8, system_sound_port).put(w),
             KObject::SystemSound => 12u8.put(w),
+            KObject::MessageUi => 13u8.put(w),
         }
     }
 }
@@ -404,6 +405,8 @@ impl Get for KObject {
             11 => KObject::MediaServer {
                 system_sound_port: Get::get(r),
             },
+            12 => KObject::SystemSound,
+            13 => KObject::MessageUi,
             _ => KObject::SystemSound,
         }
     }

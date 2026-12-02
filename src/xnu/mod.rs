@@ -194,6 +194,13 @@ impl Kernel {
         let (mem, vm, cpu) = Self::load_image(&fw, &vfs, &shared_cache, exe_path, &argv, env)?;
 
         let mut ipc = mach::Ipc::new();
+        let messageui = ipc.new_kernel_port(mach::KObject::MessageUi);
+        for service in [
+            "com.apple.mobilemail",
+            "com.apple.mobilemail.messageuiservices",
+        ] {
+            ipc.services.insert(service.into(), messageui);
+        }
         let thread_port = ipc.new_kernel_port(mach::KObject::Thread(0));
         let iokit = iokit::Registry::new(&fw.info);
         Ok(Kernel {

@@ -54,6 +54,7 @@ pub enum KObject {
         system_sound_port: u32,
     },
     SystemSound,
+    MessageUi,
 }
 
 #[derive(Debug, Default)]
@@ -318,6 +319,50 @@ impl Kernel {
         }
         if obj == KObject::SystemSound {
             return self.system_sound_msg(msg);
+        }
+        if obj == KObject::MessageUi {
+            if id != 79001 {
+                return Some(reply(msg, &[KERN_SUCCESS], &[]));
+            }
+            // CPDistributedMessagingCenter wraps handler results in a
+            // dictionary under "return". Its reply format carries three
+            // serialized payload slots; empty dictionaries represent the
+            // unconfigured mail service without invoking MobileMail.
+            const EMPTY_RETURN_DICT: &[u8] = &[
+                0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30, 0xd1, 0x1, 0x2, 0x56, 0x72, 0x65,
+                0x74, 0x75, 0x72, 0x6e, 0xd0, 0x8, 0xb, 0x12, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1,
+                0x1, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x3, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+                0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x13,
+            ];
+            let mut addrs = Vec::new();
+            for _ in 0..3 {
+                let addr =
+                    self.vm_allocate(0, EMPTY_RETURN_DICT.len() as u32, 0, 1, "messageui")?;
+                write_bytes(&mut self.mem, addr, EMPTY_RETURN_DICT);
+                addrs.push(addr);
+            }
+            let mut out = Vec::new();
+            for w in [0x80001200, 0x54, 0, le(msg, 12), 0, id + 100, 3] {
+                out.extend(w.to_le_bytes());
+            }
+            const OOL_FLAGS: u32 = 1 << 24 | 1 << 8;
+            for (a, size) in addrs
+                .into_iter()
+                .map(|a| (a, EMPTY_RETURN_DICT.len() as u32))
+            {
+                out.extend(a.to_le_bytes());
+                out.extend(size.to_le_bytes());
+                out.extend(OOL_FLAGS.to_le_bytes());
+            }
+            out.extend([0, 0, 0, 0, 1, 0, 0, 0]);
+            for size in [
+                EMPTY_RETURN_DICT.len() as u32,
+                EMPTY_RETURN_DICT.len() as u32,
+                EMPTY_RETURN_DICT.len() as u32,
+            ] {
+                out.extend(size.to_le_bytes());
+            }
+            return Some(out);
         }
         match id {
             // mach_port_allocate(task, right, &name)

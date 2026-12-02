@@ -334,18 +334,22 @@ impl Kernel {
                 0x1, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x3, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
                 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x13,
             ];
-            let addr = self.vm_allocate(0, EMPTY_RETURN_DICT.len() as u32, 0, 1, "messageui")?;
-            write_bytes(&mut self.mem, addr, EMPTY_RETURN_DICT);
+            let mut addrs = Vec::new();
+            for _ in 0..3 {
+                let addr =
+                    self.vm_allocate(0, EMPTY_RETURN_DICT.len() as u32, 0, 1, "messageui")?;
+                write_bytes(&mut self.mem, addr, EMPTY_RETURN_DICT);
+                addrs.push(addr);
+            }
             let mut out = Vec::new();
             for w in [0x80001200, 0x54, 0, le(msg, 12), 0, id + 100, 3] {
                 out.extend(w.to_le_bytes());
             }
             const OOL_FLAGS: u32 = 1 << 24 | 1 << 8;
-            for (a, size) in [
-                (addr, EMPTY_RETURN_DICT.len() as u32),
-                (addr, EMPTY_RETURN_DICT.len() as u32),
-                (addr, EMPTY_RETURN_DICT.len() as u32),
-            ] {
+            for (a, size) in addrs
+                .into_iter()
+                .map(|a| (a, EMPTY_RETURN_DICT.len() as u32))
+            {
                 out.extend(a.to_le_bytes());
                 out.extend(size.to_le_bytes());
                 out.extend(OOL_FLAGS.to_le_bytes());

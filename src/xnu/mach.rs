@@ -776,6 +776,11 @@ impl Kernel {
             // MIG clients leave msgh_size to the kernel, which sets it from
             // the send size.
             data[4..8].copy_from_slice(&send_size.to_le_bytes());
+            // Receivers rely on this shape, so a complex message whose
+            // descriptors don't fit is refused here rather than queued.
+            if !is_well_formed_message(&data) {
+                return Some(MACH_SEND_MSG_TOO_SMALL);
+            }
             // Swap remote/local for the receiver's view, as the kernel does.
             data[8..12].copy_from_slice(&local.to_le_bytes());
             data[12..16].copy_from_slice(&remote.to_le_bytes());

@@ -2129,7 +2129,14 @@ mod tests {
             );
         }
         // Counterexample: this used to overflow computing the last row's end.
-        assert!(!surface_layout_ok(0x4000, u32::MAX, u32::MAX, u32::MAX, 4, u32::MAX));
+        assert!(!surface_layout_ok(
+            0x4000,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            4,
+            u32::MAX
+        ));
         // Zero-width images are held to the same row extent, conservatively.
         assert!(!surface_layout_ok(0x4000, 17, 0, 6, 20, 1));
         // Counterexample: IOSurfaceBytesPerRow smaller than a row of pixels

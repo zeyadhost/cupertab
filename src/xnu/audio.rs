@@ -353,4 +353,82 @@ mod tests {
         assert_eq!(msg.len(), 84);
         assert_eq!(parse_scalar(&msg, 2), Some(1101));
     }
+
+    /// Deterministic xorshift64 so failures reproduce from the case number.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 32) as u32
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            self.next() % n
+        }
+    }
+
+    const UNLOCK_REGISTRATION: &str = concat!(
+        "1300008018d6df2f030600000000000000000000cb5d000002000000",
+        "03f70100d8d5df2fd8f7130000a0fa03444501000001c401000000",
+        "00010000002a0000002f53797374656d2f4c6962726172792f417564696f",
+        "2f5549536f756e64732f756e6c6f636b2e636166000000444501004d040000"
+    );
+
+    #[test]
+    fn truncated_registrations_parse_to_nothing() {
+        let msg = unhex(UNLOCK_REGISTRATION);
+        for len in 0..msg.len() {
+            assert_eq!(parse_action_data(&msg[..len]), None, "length {len}");
+        }
+    }
+
+    #[test]
+    fn scalar_parsing_needs_the_whole_word() {
+        let msg = unhex(concat!(
+            "1300008000000001030600000000000000000000ca5d000002000000",
+            "03f7010000000000000013000000000000000000000013000000000001000000",
+            "605ff32e000000004d040000000000000000000000000000"
+        ));
+        let pos = arg(&msg, 2).unwrap();
+        for len in 0..=msg.len() {
+            let want = (len >= pos + 4).then_some(1101);
+            assert_eq!(parse_scalar(&msg[..len], 2), want, "length {len}");
+        }
+    }
+
+    #[test]
+    fn parsers_never_panic_on_arbitrary_messages() {
+        let mut rng = Rng(0x5157_e450_0d00_0001);
+        let observed = unhex(UNLOCK_REGISTRATION);
+        for case in 0..50_000 {
+            let mut msg: Vec<u8> = if case % 2 == 0 {
+                observed.clone()
+            } else {
+                (0..rng.below(160)).map(|_| rng.next() as u8).collect()
+            };
+            for _ in 0..rng.below(4) {
+                if msg.is_empty() {
+                    break;
+                }
+                let at = rng.below(msg.len() as u32) as usize;
+                msg[at] = rng.next() as u8;
+            }
+            if rng.below(3) == 0 && msg.len() >= 28 {
+                // Descriptor counts that point the body past the end.
+                let count = [1, 7, 0x1000_0000, u32::MAX][rng.below(4) as usize];
+                msg[0] |= 0x80;
+                msg[3] |= 0x80;
+                msg[24..28].copy_from_slice(&count.to_le_bytes());
+            }
+            msg.truncate(rng.below(msg.len() as u32 + 1) as usize);
+            if let Some((path, _)) = parse_action_data(&msg) {
+                assert!(path.len() <= 1024 && !path.contains('\0'), "case {case}");
+            }
+            for index in 0..4 {
+                let _ = parse_scalar(&msg, index);
+            }
+        }
+    }
 }

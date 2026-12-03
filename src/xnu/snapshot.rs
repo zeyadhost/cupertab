@@ -867,13 +867,7 @@ fn restore(fw: Firmware, overlay: &Path, b: &[u8]) -> Result<Kernel, Box<Firmwar
         parked: procs.into_iter().collect(),
         test_input: {
             let mut input = super::testinput::parse();
-            // Scripted input is timed from boot. Keep a script's relative
-            // steps intact when a restore begins after its first timestamp.
-            if let Some(first) = input.last().map(|s| s.0).filter(|&t| t < now) {
-                for step in &mut input {
-                    step.0 += now - first;
-                }
-            }
+            super::testinput::shift_past_script(&mut input, now);
             input
         },
         graphics_input_target: None,

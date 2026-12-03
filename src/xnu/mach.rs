@@ -324,45 +324,19 @@ impl Kernel {
             if id != 79001 {
                 return Some(reply(msg, &[KERN_SUCCESS], &[]));
             }
-            // CPDistributedMessagingCenter wraps handler results in a
-            // dictionary under "return". Its reply format carries three
-            // serialized payload slots; empty dictionaries represent the
-            // unconfigured mail service without invoking MobileMail.
-            const EMPTY_RETURN_DICT: &[u8] = &[
-                0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30, 0xd1, 0x1, 0x2, 0x56, 0x72, 0x65,
-                0x74, 0x75, 0x72, 0x6e, 0xd0, 0x8, 0xb, 0x12, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1,
-                0x1, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x3, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
-                0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x13,
-            ];
             let mut addrs = Vec::new();
             for _ in 0..3 {
-                let addr =
-                    self.vm_allocate(0, EMPTY_RETURN_DICT.len() as u32, 0, 1, "messageui")?;
-                write_bytes(&mut self.mem, addr, EMPTY_RETURN_DICT);
+                let addr = self.vm_allocate(
+                    0,
+                    MESSAGEUI_EMPTY_RETURN_DICT.len() as u32,
+                    0,
+                    1,
+                    "messageui",
+                )?;
+                write_bytes(&mut self.mem, addr, MESSAGEUI_EMPTY_RETURN_DICT);
                 addrs.push(addr);
             }
-            let mut out = Vec::new();
-            for w in [0x80001200, 0x54, 0, le(msg, 12), 0, id + 100, 3] {
-                out.extend(w.to_le_bytes());
-            }
-            const OOL_FLAGS: u32 = 1 << 24 | 1 << 8;
-            for (a, size) in addrs
-                .into_iter()
-                .map(|a| (a, EMPTY_RETURN_DICT.len() as u32))
-            {
-                out.extend(a.to_le_bytes());
-                out.extend(size.to_le_bytes());
-                out.extend(OOL_FLAGS.to_le_bytes());
-            }
-            out.extend([0, 0, 0, 0, 1, 0, 0, 0]);
-            for size in [
-                EMPTY_RETURN_DICT.len() as u32,
-                EMPTY_RETURN_DICT.len() as u32,
-                EMPTY_RETURN_DICT.len() as u32,
-            ] {
-                out.extend(size.to_le_bytes());
-            }
-            return Some(out);
+            return Some(messageui_reply(msg, &addrs));
         }
         match id {
             // mach_port_allocate(task, right, &name)
@@ -945,22 +919,7 @@ impl Kernel {
         let Some(destination) = self.ipc.ports.get_mut(&port) else {
             return;
         };
-        let info_size = if info.is_empty() { 0 } else { info.len() + 1 };
-        // Mach message trailers start on the next four-byte boundary.
-        let mut data = vec![0; GRAPHICS_EVENT_HEADER + info_size.next_multiple_of(4)];
-        for (offset, value) in [
-            (0, RECEIVED_SEND_RIGHT),
-            (4, data.len() as u32),
-            (12, port),
-            (20, GRAPHICS_EVENT_ID),
-            (24, kind),
-        ] {
-            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-        }
-        data[52..60].copy_from_slice(&timestamp.to_le_bytes());
-        data[68..72].copy_from_slice(&sender_pid.to_le_bytes());
-        data[72..76].copy_from_slice(&(info_size as u32).to_le_bytes());
-        data[GRAPHICS_EVENT_HEADER..GRAPHICS_EVENT_HEADER + info.len()].copy_from_slice(info);
+        let data = graphics_system_event_message(port, kind, sender_pid, timestamp, info);
         destination.queue.push_back((data, sender_pid, Vec::new()));
     }
 
@@ -1059,6 +1018,66 @@ impl Kernel {
 // GraphicsServices on iOS 4.2.1 sends message 123 with a 52-byte
 // GSEventRecord before any event-specific data.
 const GRAPHICS_EVENT_ID: u32 = 123;
+
+/// CPDistributedMessagingCenter wraps handler results in a dictionary under
+/// "return". Its reply format carries three serialized payload slots; empty
+/// dictionaries represent the unconfigured mail service without invoking
+/// MobileMail.
+const MESSAGEUI_EMPTY_RETURN_DICT: &[u8] = &[
+    0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30, 0xd1, 0x1, 0x2, 0x56, 0x72, 0x65, 0x74, 0x75,
+    0x72, 0x6e, 0xd0, 0x8, 0xb, 0x12, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1, 0x1, 0x0, 0x0, 0x0, 0x0,
+    0x0, 0x0, 0x0, 0x3, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+    0x13,
+];
+
+/// The MessageUI reply, with one out-of-line copy of the empty result at
+/// each of `addrs`.
+fn messageui_reply(msg: &[u8], addrs: &[u32]) -> Vec<u8> {
+    let size = MESSAGEUI_EMPTY_RETURN_DICT.len() as u32;
+    let mut out = Vec::new();
+    for w in [0x80001200, 0x54, 0, le(msg, 12), 0, le(msg, 20) + 100, 3] {
+        out.extend(w.to_le_bytes());
+    }
+    const OOL_FLAGS: u32 = 1 << 24 | 1 << 8;
+    for &a in addrs {
+        out.extend(a.to_le_bytes());
+        out.extend(size.to_le_bytes());
+        out.extend(OOL_FLAGS.to_le_bytes());
+    }
+    out.extend([0, 0, 0, 0, 1, 0, 0, 0]);
+    for _ in addrs {
+        out.extend(size.to_le_bytes());
+    }
+    out
+}
+
+/// A GraphicsServices system event for `port`, with `info` as its
+/// NUL-terminated payload.
+fn graphics_system_event_message(
+    port: u32,
+    kind: u32,
+    sender_pid: u32,
+    timestamp: u64,
+    info: &[u8],
+) -> Vec<u8> {
+    let info_size = if info.is_empty() { 0 } else { info.len() + 1 };
+    // Mach message trailers start on the next four-byte boundary.
+    let mut data = vec![0; GRAPHICS_EVENT_HEADER + info_size.next_multiple_of(4)];
+    for (offset, value) in [
+        (0, RECEIVED_SEND_RIGHT),
+        (4, data.len() as u32),
+        (12, port),
+        (20, GRAPHICS_EVENT_ID),
+        (24, kind),
+    ] {
+        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    data[52..60].copy_from_slice(&timestamp.to_le_bytes());
+    data[68..72].copy_from_slice(&sender_pid.to_le_bytes());
+    data[72..76].copy_from_slice(&(info_size as u32).to_le_bytes());
+    data[GRAPHICS_EVENT_HEADER..GRAPHICS_EVENT_HEADER + info.len()].copy_from_slice(info);
+    data
+}
 const GRAPHICS_EVENT_HEADER: usize = 24 + 52;
 const RECEIVED_SEND_RIGHT: u32 = MACH_MSG_TYPE_PORT_SEND << 8;
 
@@ -1626,5 +1645,78 @@ mod tests {
         let response = media_server_reply(&request, system_sound_port);
         assert_eq!(le(&response, 0) & 0x80000000, 0);
         assert_eq!(le(&response, 32), MIG_BAD_ID);
+    }
+
+    /// Deterministic xorshift64 so failures reproduce from the case number.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 32) as u32
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn graphics_system_events_end_on_a_word_boundary() {
+        let mut rng = Rng(0x6e5e_7e47_5eed_0001);
+        for case in 0..2000 {
+            let info: Vec<u8> = (0..rng.below(80))
+                .map(|_| 1 + rng.below(255) as u8)
+                .collect();
+            let (port, kind, pid) = (rng.next(), rng.next(), rng.next());
+            let timestamp = u64::from(rng.next()) << 32 | u64::from(rng.next());
+            let m = graphics_system_event_message(port, kind, pid, timestamp, &info);
+            let info_size = if info.is_empty() { 0 } else { info.len() + 1 };
+            assert_eq!(m.len() % 4, 0, "case {case}");
+            assert_eq!(le(&m, 4) as usize, m.len(), "case {case}");
+            assert!(
+                m.len() - GRAPHICS_EVENT_HEADER - info_size < 4,
+                "case {case}"
+            );
+            assert_eq!(le(&m, 12), port);
+            assert_eq!(le(&m, 20), GRAPHICS_EVENT_ID);
+            assert_eq!(le(&m, 24), kind);
+            assert_eq!(&m[52..60], &timestamp.to_le_bytes());
+            assert_eq!(le(&m, 68), pid);
+            assert_eq!(le(&m, 72) as usize, info_size, "case {case}");
+            let payload = &m[GRAPHICS_EVENT_HEADER..];
+            assert_eq!(&payload[..info.len()], &info[..]);
+            assert!(payload[info.len()..].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn messageui_result_is_an_empty_return_dictionary() {
+        let value =
+            plist::Value::from_reader(std::io::Cursor::new(MESSAGEUI_EMPTY_RETURN_DICT)).unwrap();
+        let dict = value.as_dictionary().unwrap();
+        assert_eq!(dict.len(), 1);
+        assert!(dict["return"].as_dictionary().unwrap().is_empty());
+    }
+
+    #[test]
+    fn messageui_reply_describes_each_buffer() {
+        let mut request = [0; 24];
+        request[12..16].copy_from_slice(&0x1503u32.to_le_bytes());
+        request[20..24].copy_from_slice(&79001u32.to_le_bytes());
+        let addrs = [0x1000_0000, 0x1000_1000, 0x1000_2000];
+        let m = messageui_reply(&request, &addrs);
+        assert_eq!(le(&m, 4) as usize, m.len());
+        assert_eq!(le(&m, 0) & 0x80000000, 0x80000000);
+        assert_eq!(le(&m, 12), 0x1503);
+        assert_eq!(le(&m, 20), 79101);
+        assert_eq!(le(&m, 24), 3);
+        let size = MESSAGEUI_EMPTY_RETURN_DICT.len() as u32;
+        for (i, &addr) in addrs.iter().enumerate() {
+            assert_eq!(le(&m, 28 + 12 * i), addr);
+            assert_eq!(le(&m, 32 + 12 * i), size);
+            assert_eq!(le(&m, 72 + 4 * i), size);
+        }
     }
 }

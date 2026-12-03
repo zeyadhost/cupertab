@@ -350,4 +350,165 @@ mod tests {
         bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
         assert!(!wav_data_is_complete(&bytes));
     }
+
+    /// Deterministic xorshift64 so failures reproduce from the case number.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 32) as u32
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            self.next() % n
+        }
+    }
+
+    /// Chunks as `(id, declared size, bytes actually present)`.
+    fn riff(chunks: &[(&[u8; 4], u32, usize)]) -> Vec<u8> {
+        let mut bytes = b"RIFF\0\0\0\0WAVE".to_vec();
+        for &(id, size, present) in chunks {
+            bytes.extend(id);
+            bytes.extend(size.to_le_bytes());
+            bytes.extend(std::iter::repeat_n(0x5a, present));
+        }
+        bytes
+    }
+
+    /// Whether a `data` chunk is reached through in-bounds, word-aligned
+    /// chunks and is itself fully present, using 64-bit arithmetic.
+    fn reference_data_is_complete(bytes: &[u8]) -> bool {
+        if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+            return false;
+        }
+        let len = bytes.len() as u64;
+        let mut pos = 12u64;
+        while pos + 8 <= len {
+            let p = pos as usize;
+            let size = u64::from(u32::from_le_bytes(bytes[p + 4..p + 8].try_into().unwrap()));
+            if &bytes[p..p + 4] == b"data" {
+                return pos + 8 + size <= len;
+            }
+            pos += 8 + size + size % 2;
+            if pos > len {
+                return false;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn wav_chunk_walk_matches_reference_for_random_layouts() {
+        let ids: [&[u8; 4]; 5] = [b"fmt ", b"fact", b"LIST", b"data", b"junk"];
+        let mut rng = Rng(0xa0d1_0f11_e5ee_d001);
+        for case in 0..20_000 {
+            let mut chunks = Vec::new();
+            for _ in 0..1 + rng.below(4) {
+                let id = ids[rng.below(5) as usize];
+                let present = rng.below(24) as usize;
+                let size = match rng.below(6) {
+                    0 => u32::MAX - rng.below(64),
+                    1 => present as u32 + 1 + rng.below(8),
+                    2 => present.saturating_sub(1 + rng.below(4) as usize) as u32,
+                    _ => present as u32,
+                };
+                chunks.push((id, size, present));
+            }
+            let mut bytes = riff(&chunks);
+            if rng.below(4) == 0 {
+                bytes.truncate(rng.below(bytes.len() as u32 + 1) as usize);
+            }
+            assert_eq!(
+                wav_data_is_complete(&bytes),
+                reference_data_is_complete(&bytes),
+                "case {case}: {chunks:?}"
+            );
+        }
+    }
+
+    fn wav_with(spec: hound::WavSpec, samples: u32) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+            for i in 0..samples * u32::from(spec.channels) {
+                match spec.sample_format {
+                    hound::SampleFormat::Int => {
+                        let max = (1i64 << (spec.bits_per_sample - 1)) - 1;
+                        writer.write_sample((i as i64 * 37 % max) as i32).unwrap()
+                    }
+                    hound::SampleFormat::Float => writer.write_sample(i as f32 / 64.0).unwrap(),
+                }
+            }
+            writer.finalize().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn wav_reader_accepts_exactly_the_supported_pcm_layouts() {
+        let mut rng = Rng(0xa0d1_0f11_e5ee_d002);
+        for case in 0..300 {
+            let (bits, sample_format) = [
+                (8, hound::SampleFormat::Int),
+                (16, hound::SampleFormat::Int),
+                (24, hound::SampleFormat::Int),
+                (32, hound::SampleFormat::Int),
+                (32, hound::SampleFormat::Float),
+            ][rng.below(5) as usize];
+            let spec = hound::WavSpec {
+                channels: 1 + rng.below(2) as u16,
+                sample_rate: [8000, 22050, 44100][rng.below(3) as usize],
+                bits_per_sample: bits,
+                sample_format,
+            };
+            let samples = rng.below(64);
+            let result = AudioFile::read_from_vec(wav_with(spec, samples));
+            let supported = sample_format == hound::SampleFormat::Int && bits <= 16;
+            assert_eq!(result.is_ok(), supported, "case {case}: {spec:?}");
+            let Ok(mut audio) = result else { continue };
+            let expected = u64::from(samples) * u64::from(spec.channels) * u64::from(bits / 8);
+            assert_eq!(audio.byte_count(), expected, "case {case}: {spec:?}");
+            let mut buffer = vec![0; expected as usize];
+            assert_eq!(audio.read_bytes(0, &mut buffer), Ok(expected as usize));
+        }
+    }
+
+    #[test]
+    fn wav_reader_survives_corrupted_chunk_headers() {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 8000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let pristine = wav_with(spec, 16);
+        let data = pristine.windows(4).position(|w| w == b"data").unwrap();
+        let mut rng = Rng(0xa0d1_0f11_e5ee_d003);
+        for case in 0..3000 {
+            let mut bytes = pristine.clone();
+            for _ in 0..1 + rng.below(3) {
+                // The RIFF, fmt and data chunk sizes. Format fields stay intact
+                // because Symphonia, the fallback decoder, overflows on some.
+                let at = [4, 16, data + 4][rng.below(3) as usize];
+                let value = match rng.below(4) {
+                    0 => u32::MAX - rng.below(16),
+                    1 => rng.below(64),
+                    _ => rng.next(),
+                };
+                bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            if rng.below(3) == 0 {
+                bytes.truncate(rng.below(bytes.len() as u32) as usize);
+            }
+            let Ok(mut audio) = AudioFile::read_from_vec(bytes.clone()) else {
+                continue;
+            };
+            let count = audio.byte_count();
+            assert!(count <= bytes.len() as u64, "case {case}: {count} bytes");
+            let mut buffer = vec![0; count as usize];
+            let _ = audio.read_bytes(0, &mut buffer);
+        }
+    }
 }

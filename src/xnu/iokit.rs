@@ -1032,15 +1032,30 @@ fn mbx_draw_quad(mem: &mut Mem, src: MbxSurface, dst: MbxSurface, w: &[u32]) {
     }
     let (t0, t1, t2) = (t(0), t(1), t(2));
     let (du, dv) = ((t1.0 - t0.0, t2.0 - t0.0), (t1.1 - t0.1, t2.1 - t0.1));
-    let norm = (
-        src.2.next_power_of_two() as f32,
-        src.3.next_power_of_two() as f32,
-    );
+    // The producer normalizes texture coordinates by the power-of-two size
+    // of the copied rectangle, not by the surface's logical dimensions.
+    // Words 17 and 18 carry that size as floor(log2(size - 1)) - 2, with a
+    // minimum texture size of 8, so the scale exponent is word + 3. Partial
+    // animation updates use smaller rectangles and therefore a smaller
+    // coordinate scale; treating them as full-surface coordinates compresses
+    // the texture vertically.
+    let scale = |i: usize| 2f32.powi(w[i].saturating_add(3).min(30) as i32);
+    let norm = (scale(17), scale(18));
     let color = [f(40), f(41), f(42), f(43)];
     let clip = |v: f32, max: u32| (v.max(0.0) as u32).min(max);
-    let (x0, y0) = (clip(f(6).min(f(8)), dst.2), clip(f(7).min(f(9)), dst.3));
-    let (x1, y1) = (clip(f(6).max(f(8)), dst.2), clip(f(7).max(f(9)), dst.3));
-    if x0 == x1 || y0 == y1 {
+    // Words 14 and 15 are the producer's integer x/y scissor rectangles,
+    // packed as `(maximum << 16) | minimum`. Clipping is independent of the
+    // floating-point quad bounds: animation updates use it to expose only a
+    // dirty slice while the textured geometry continues moving underneath.
+    let (x0, y0) = (
+        clip(f(6).min(f(8)), dst.2).max((w[14] & 0xffff).min(dst.2)),
+        clip(f(7).min(f(9)), dst.3).max((w[15] & 0xffff).min(dst.3)),
+    );
+    let (x1, y1) = (
+        clip(f(6).max(f(8)), dst.2).min((w[14] >> 16).min(dst.2)),
+        clip(f(7).max(f(9)), dst.3).min((w[15] >> 16).min(dst.3)),
+    );
+    if x0 >= x1 || y0 >= y1 {
         return;
     }
     let inside = |v: f32| (0.0..=1.0).contains(&v);
@@ -1569,10 +1584,8 @@ mod tests {
             return;
         }
         let (t0, t1, t2) = (t(0), t(1), t(2));
-        let norm = (
-            src.2.next_power_of_two() as f32,
-            src.3.next_power_of_two() as f32,
-        );
+        let scale = |i: usize| 2f32.powi(w[i].saturating_add(3).min(30) as i32);
+        let norm = (scale(17), scale(18));
         let color = [f(40), f(41), f(42), f(43)];
         let clip = |v: f32, max: u32| (v.max(0.0) as u32).min(max);
         let (x0, y0) = (clip(f(6).min(f(8)), dst.2), clip(f(7).min(f(9)), dst.3));
@@ -1848,6 +1861,8 @@ mod tests {
     ) -> Vec<u32> {
         let mut w = vec![0; 44];
         w[0] = 9;
+        w[14] = 0xffff_0000;
+        w[15] = 0xffff_0000;
         for i in 0..4 {
             w[6 + i] = bounds[i].to_bits();
             w[21 + 2 * i] = p[i].0.to_bits();
@@ -1859,10 +1874,16 @@ mod tests {
         w
     }
 
+    fn quad_scale_word(size: u32) -> u32 {
+        let size = size.max(8);
+        (31 - (size - 1).leading_zeros()).saturating_sub(2)
+    }
+
     fn random_quad(rng: &mut Rng, src: MbxSurface, dst: MbxSurface) -> Vec<u32> {
+        let scale_words = (rng.below(6), rng.below(6));
         let norm = (
-            src.2.next_power_of_two() as f32,
-            src.3.next_power_of_two() as f32,
+            2f32.powi((scale_words.0 + 3) as i32),
+            2f32.powi((scale_words.1 + 3) as i32),
         );
         let fraction = [
             0.5, 0.25, 0.75, 0.1, 0.9, 0.49999997, 0.50000006, 0.99999994,
@@ -1950,6 +1971,8 @@ mod tests {
             }
         };
         let mut w = quad_packet(p, t, bounds, color);
+        w[17] = scale_words.0;
+        w[18] = scale_words.1;
         if kind == 6 {
             let i = rng.pick(&[21, 22, 23, 24, 25, 26, 29, 30, 31, 32, 33, 34]);
             w[i] = w[i].wrapping_add(rng.pick(&[1, u32::MAX]));
@@ -2038,7 +2061,9 @@ mod tests {
         let u = 86.0 / 128.0;
         let p = [(0.0, 0.0), (86.0, 0.0), (0.0, 16.0), (86.0, 16.0)];
         let t = [(0.0, 0.0), (u, 0.0), (0.0, 1.0), (u, 1.0)];
-        let w = quad_packet(p, t, [0.0, 0.0, 86.0, 16.0], [1.0; 4]);
+        let mut w = quad_packet(p, t, [0.0, 0.0, 86.0, 16.0], [1.0; 4]);
+        w[17] = quad_scale_word(86);
+        w[18] = quad_scale_word(16);
         mbx_draw_quad(&mut mem, src, dst, &w);
         for y in 0..16 {
             assert_eq!(
@@ -2047,6 +2072,68 @@ mod tests {
                 "row {y}"
             );
         }
+    }
+
+    #[test]
+    fn mbx_draw_quad_uses_packet_texture_scale() {
+        // Notes redraws a 25x23 toolbar glyph in a 16-row dirty slice with
+        // v running 0..1. The packet's vertical scale word describes a
+        // 16-row copy, so row 16 must not be reached: using the surface's
+        // power-of-two height (32) compresses the glyph into a sliced double.
+        let mut mem = Mem::new();
+        let src = (ARENA, 32 * 4, 25, 23);
+        let dst = (ARENA + 0x1000, 32 * 4, 32, 20);
+        let pixels: Vec<u8> = (0..32 * 23u32)
+            .flat_map(|i| {
+                let (x, y) = (i % 32, i / 32);
+                [y as u8, x as u8, 0, 255]
+            })
+            .collect();
+        write_bytes(&mut mem, src.0, &pixels);
+        let p = [(0.0, 0.0), (25.0, 0.0), (0.0, 16.0), (25.0, 16.0)];
+        let t = [
+            (0.0, 0.0),
+            (25.0 / 32.0, 0.0),
+            (0.0, 1.0),
+            (25.0 / 32.0, 1.0),
+        ];
+        let mut w = quad_packet(p, t, [0.0, 0.0, 25.0, 16.0], [1.0; 4]);
+        w[17] = 2;
+        w[18] = 1;
+
+        mbx_draw_quad(&mut mem, src, dst, &w);
+
+        for y in 0..16 {
+            assert_eq!(read_bytes(&mem, dst.0 + y * dst.1, 4)[0], y as u8);
+        }
+    }
+
+    #[test]
+    fn mbx_draw_quad_clips_to_integer_scissor() {
+        let mut mem = Mem::new();
+        let src = (ARENA, 4 * 4, 4, 4);
+        let dst = (ARENA + 0x100, 8 * 4, 8, 8);
+        let pixels: Vec<u8> = (0..16u32)
+            .flat_map(|i| [i as u8, 0x40, 0x80, 255])
+            .collect();
+        write_bytes(&mut mem, src.0, &pixels);
+        let p = [(1.0, 1.0), (5.0, 1.0), (1.0, 5.0), (5.0, 5.0)];
+        let t = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
+        let mut w = quad_packet(p, t, [1.0, 1.0, 5.0, 5.0], [1.0; 4]);
+        w[14] = (4 << 16) | 2;
+        w[15] = (4 << 16) | 2;
+
+        mbx_draw_quad(&mut mem, src, dst, &w);
+
+        let mut lit = Vec::new();
+        for y in 0..8 {
+            for x in 0..8 {
+                if read_bytes(&mem, dst.0 + y * dst.1 + x * 4, 4)[3] == 255 {
+                    lit.push((x, y));
+                }
+            }
+        }
+        assert_eq!(lit, [(2, 2), (3, 2), (2, 3), (3, 3)]);
     }
 
     #[test]

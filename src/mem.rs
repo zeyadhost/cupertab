@@ -466,6 +466,36 @@ impl Mem {
         }
     }
 
+    /// Host range of `len` contiguous guest bytes at `addr` for the CPU
+    /// interpreter, or [None] if any of them would fail [Self::cpu_read]
+    /// or the range wraps around the address space or CPU window.
+    #[cfg_attr(feature = "dynarmic", allow(dead_code))]
+    #[inline(always)]
+    fn cpu_range(&self, addr: VAddr, len: GuestUSize) -> Option<std::ops::Range<usize>> {
+        if addr < self.null_segment_size {
+            return None;
+        }
+        let last = addr.checked_add(len.checked_sub(1)?)?;
+        let start = host_index(addr);
+        let end = host_index(last) + 1;
+        (end.checked_sub(start)? == len as usize).then_some(start..end)
+    }
+    /// Borrow `len` guest bytes for the CPU interpreter, or [None] where
+    /// a byte-by-byte [Self::cpu_read] of the range would fail at all.
+    #[cfg_attr(feature = "dynarmic", allow(dead_code))]
+    #[inline(always)]
+    pub fn cpu_bytes(&self, addr: VAddr, len: GuestUSize) -> Option<&[u8]> {
+        let range = self.cpu_range(addr, len)?;
+        self.bytes().get(range)
+    }
+    /// Mutable version of [Self::cpu_bytes].
+    #[cfg_attr(feature = "dynarmic", allow(dead_code))]
+    #[inline(always)]
+    pub fn cpu_bytes_mut(&mut self, addr: VAddr, len: GuestUSize) -> Option<&mut [u8]> {
+        let range = self.cpu_range(addr, len)?;
+        self.bytes_mut().get_mut(range)
+    }
+
     /// Special version of [Self::bytes_at] that returns [None] rather than
     /// panicking on failure. Only for use by [crate::gdb::GdbServer].
     pub fn get_bytes_fallible(&self, addr: ConstVoidPtr, count: GuestUSize) -> Option<&[u8]> {

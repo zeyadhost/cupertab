@@ -60,18 +60,6 @@ impl<const N: usize> Matrix<N> {
         Matrix(res)
     }
 
-    #[allow(dead_code)]
-    pub fn transpose(&self) -> Self {
-        let mut res = [[0f32; N]; N];
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..N {
-            for j in 0..N {
-                res[j][i] = self.0[i][j];
-            }
-        }
-        Matrix(res)
-    }
-
     /// Transform a column vector using the matrix: computes M × v where M is
     /// the matrix and v is `vector` as a column vector.
     pub fn transform(&self, vector: [f32; N]) -> [f32; N] {

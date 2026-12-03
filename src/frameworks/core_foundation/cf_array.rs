@@ -16,7 +16,6 @@ use crate::mem::ConstVoidPtr;
 use crate::objc::{id, msg, msg_class};
 use crate::Environment;
 
-#[allow(dead_code)]
 pub type CFArrayRef = super::CFTypeRef;
 pub type CFMutableArrayRef = super::CFTypeRef;
 

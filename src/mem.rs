@@ -72,7 +72,6 @@ impl<T, const MUT: bool> std::hash::Hash for Ptr<T, MUT> {
 pub type ConstPtr<T> = Ptr<T, false>;
 /// Mutable guest pointer type (like Rust's `*mut T`).
 pub type MutPtr<T> = Ptr<T, true>;
-#[allow(dead_code)]
 /// Constant guest pointer-to-void type (like C's `const void *`)
 pub type ConstVoidPtr = ConstPtr<std::ffi::c_void>;
 /// Mutable guest pointer-to-void type (like C's `void *`)
@@ -104,7 +103,6 @@ impl<T, const MUT: bool> Ptr<T, MUT> {
 }
 
 impl<T> ConstPtr<T> {
-    #[allow(dead_code)]
     pub fn cast_mut(self) -> MutPtr<T> {
         Ptr::from_bits(self.to_bits())
     }

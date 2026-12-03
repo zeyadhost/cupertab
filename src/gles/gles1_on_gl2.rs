@@ -829,9 +829,6 @@ impl GLES for GLES1OnGL2<'_> {
     unsafe fn Flush(&mut self) {
         gl21::Flush();
     }
-    unsafe fn GetString(&mut self, name: GLenum) -> *const GLubyte {
-        gl21::GetString(name)
-    }
 
     // Other state manipulation
     unsafe fn AlphaFunc(&mut self, func: GLenum, ref_: GLclampf) {

@@ -250,16 +250,6 @@ impl ObjC {
         self.class_has_uninherited_method(ObjC::read_isa(obj, mem), sel)
     }
 
-    #[allow(dead_code)]
-    pub fn object_get_method_signature(
-        &self,
-        mem: &Mem,
-        obj: id,
-        sel: SEL,
-    ) -> Option<&ConstPtr<u8>> {
-        self.class_get_method_signature(ObjC::read_isa(obj, mem), sel)
-    }
-
     /// Same as [Self::object_has_method], but using a named selector (rather
     /// than a pointer).
     pub fn object_has_method_named(&self, mem: &Mem, obj: id, sel_name: &str) -> bool {

@@ -87,11 +87,7 @@ where
         env.current_thread,
     );
 
-    //panic_on_gl_errors(&mut *gles);
-    let res = f(gles.as_mut(), &mut env.mem);
-    //panic_on_gl_errors(&mut *gles);
-    #[allow(clippy::let_and_return)]
-    res
+    f(gles.as_mut(), &mut env.mem)
 }
 
 /// Version of with_ctx_and_mem which panics on a missing context.
@@ -112,28 +108,7 @@ where
         env.current_thread,
     );
 
-    //panic_on_gl_errors(&mut **gles);
-    let res = f(gles.as_mut(), &mut env.mem);
-    //panic_on_gl_errors(&mut **gles);
-    #[allow(clippy::let_and_return)]
-    res
-}
-
-/// Useful for debugging
-#[allow(dead_code)]
-fn panic_on_gl_errors(gles: &mut dyn GLES) {
-    let mut did_error = false;
-    loop {
-        let err = unsafe { gles.GetError() };
-        if err == 0 {
-            break;
-        }
-        did_error = true;
-        echo!("glGetError() => {:#x}", err);
-    }
-    if did_error {
-        panic!();
-    }
+    f(gles.as_mut(), &mut env.mem)
 }
 
 // Generic state manipulation

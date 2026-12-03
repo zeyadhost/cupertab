@@ -57,18 +57,6 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     let archive: NIBArchive = NIBArchive::from_bytes(env.mem.bytes_at(bytes.cast(), length)).unwrap();
 
-    // for (i, object) in archive.objects().iter().enumerate() {
-    //     let class_name = object.class_name(archive.class_names()).name();
-    //     println!("[{i}] Object of a class '{class_name}':");
-    //
-    //     let values: &[nibarchive::Value] = object.values(archive.values());
-    //     for (j, value) in values.iter().enumerate() {
-    //         let key = value.key(archive.keys());
-    //         let inner_value = value.value();
-    //         println!("-- [{j}] {key}: {inner_value:?}");
-    //     }
-    // }
-
     let host_obj = env.objc.borrow_mut::<NIBArchiveDecoderHostObject>(this);
     assert!(host_obj.already_unarchived.is_empty());
     assert!(host_obj.current_object_idx.is_none());

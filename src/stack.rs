@@ -98,20 +98,6 @@ pub fn prep_stack_for_start(
         stack_region[i as usize] = reversed_data[(stack_height - i - 1) as usize];
     }
 
-    //println!(
-    //  "{}",
-    //  std::str::from_utf8(
-    //      &stack_region
-    //      .iter()
-    //      .flat_map(|&c| std::ascii::escape_default(c))
-    //      .collect::<Vec<u8>>())
-    //  .unwrap()
-    //);
-    //println!(
-    //    "{:?}",
-    //    mem.cstr_at_utf8(MutPtr::from_bits(mem.read((stack_ptr + 4).cast())))
-    //);
-
     assert!(stack_height.is_multiple_of(4)); // ensure padding worked properly
 
     cpu.regs_mut()[Cpu::SP] = stack_ptr.to_bits();

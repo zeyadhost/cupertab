@@ -31,9 +31,7 @@ struct UIApplicationHostObject {
 impl HostObject for UIApplicationHostObject {}
 
 pub type UIInterfaceOrientation = UIDeviceOrientation;
-#[allow(unused)]
 pub const UIInterfaceOrientationPortrait: UIInterfaceOrientation = UIDeviceOrientationPortrait;
-#[allow(unused)]
 pub const UIInterfaceOrientationPortraitUpsideDown: UIInterfaceOrientation =
     UIDeviceOrientationPortraitUpsideDown;
 // These are intentionally swapped and documented as such (the UI on the device

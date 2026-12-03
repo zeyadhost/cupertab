@@ -174,7 +174,6 @@ impl Cpu {
     /// The register number of the stack pointer.
     pub const SP: usize = 13;
     /// The register number of the link register.
-    #[allow(unused)]
     pub const LR: usize = 14;
     /// The register number of the program counter.
     pub const PC: usize = 15;

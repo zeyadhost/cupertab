@@ -75,4 +75,4 @@ By default, GDB expects that other threads will also run while stepping/continui
 
 [apitrace](https://apitrace.github.io/) is invaluable for figuring out OpenGL-related issues.
 
-More generally, and especially Outside the OpenGL realm, sometimes the most effective solution is dumping image data to a file. There's some functions in [`crate::debug`](../src/debug.rs) that might be useful for this. Don't forget that you can also use Rust's `std::fs::write` if necessary. GIMP and some other tools can read raw pixel data (easiest if the filename ends in `.data`).
+More generally, and especially Outside the OpenGL realm, sometimes the most effective solution is dumping image data to a file. Rust's `std::fs::write` can be used for this. GIMP and some other tools can read raw pixel data (easiest if the filename ends in `.data`).

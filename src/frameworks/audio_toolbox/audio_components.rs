@@ -82,7 +82,6 @@ impl Default for AudioComponentInstanceHostObject {
 
 #[derive(Copy, Clone, Debug)]
 #[repr(C, packed)]
-#[allow(dead_code)]
 pub struct AURenderCallbackStruct {
     pub input_proc: AURenderCallback,
     pub input_proc_ref_con: ConstVoidPtr,

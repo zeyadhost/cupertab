@@ -164,10 +164,6 @@ mod fiber {
                 CoroutineResult::Yield(unsafe { (*y.yielded.get()).take().unwrap() })
             }
         }
-
-        pub fn done(&self) -> bool {
-            self.inner.done
-        }
     }
 
     impl<I, Y, R> Drop for Coroutine<I, Y, R> {

@@ -32,7 +32,6 @@ mod audio;
 mod bundle;
 mod coroutine;
 mod cpu;
-mod debug;
 mod dyld;
 mod environment;
 mod firmware;

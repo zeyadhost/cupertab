@@ -10,7 +10,7 @@
 
 use super::bsd::Ret;
 use super::vm::Prot;
-use super::{read_bytes, read_u32, write_bytes, write_u32, Block, Kernel};
+use super::{read_bytes, read_u32, write_bytes, write_u32, Block, Kernel, Mem};
 use crate::mem::Ptr;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -741,8 +741,12 @@ impl Kernel {
         const MACH_RCV_MSG: u32 = 2;
         const MACH_RCV_TIMEOUT: u32 = 0x100;
         if option & MACH_SEND_MSG != 0 {
-            if let Err(kr) = check_send_header(msg, send_size, self.mem.null_segment_size()) {
+            let null_size = self.mem.null_segment_size();
+            if let Err(kr) = check_send_header(msg, send_size, null_size) {
                 return Some(kr);
+            }
+            if !guest_memory_ok(&self.mem, msg, send_size, null_size) {
+                return Some(MACH_SEND_INVALID_MEMORY);
             }
             let request = self
                 .mem
@@ -783,6 +787,11 @@ impl Kernel {
                     .to_le_bytes(),
             );
             translate_descriptors(&mut data);
+            if ool_descriptors(&data)
+                .any(|(_, addr, size)| !guest_memory_ok(&self.mem, addr, size, null_size))
+            {
+                return Some(MACH_SEND_INVALID_MEMORY);
+            }
             if let Some(obj) = port.kobject.clone() {
                 if let Some(rep) = self.kernel_msg(obj, &read_bytes(&self.mem, msg, send_size)) {
                     if local != 0 {
@@ -798,12 +807,6 @@ impl Kernel {
                     }
                 }
             } else {
-                let null_size = self.mem.null_segment_size();
-                if ool_descriptors(&data)
-                    .any(|(_, addr, size)| !guest_range_ok(addr, size, null_size))
-                {
-                    return Some(MACH_SEND_INVALID_MEMORY);
-                }
                 let ool = ool_descriptors(&data)
                     .map(|(_, addr, size)| read_bytes(&self.mem, addr, size))
                     .collect();
@@ -1202,6 +1205,17 @@ fn check_send_header(msg: u32, send_size: u32, null_size: u32) -> Result<(), u32
 /// empty, above the null page.
 fn guest_range_ok(addr: u32, size: u32, null_size: u32) -> bool {
     size == 0 || (addr >= null_size && addr.checked_add(size - 1).is_some())
+}
+
+/// Whether the bytes are in the guest address space and in the host backing
+/// memory. On Emscripten, valid high stack addresses are folded by the memory
+/// implementation before this check.
+fn guest_memory_ok(mem: &Mem, addr: u32, size: u32, null_size: u32) -> bool {
+    guest_range_ok(addr, size, null_size)
+        && (size == 0
+            || mem
+                .get_bytes_fallible(Ptr::<u8, false>::from_bits(addr).cast(), size)
+                .is_some())
 }
 
 /// The shape every queued message must have when it is received: a whole

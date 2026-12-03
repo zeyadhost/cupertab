@@ -377,6 +377,12 @@ impl Mem {
     /// this outside of binary loading, and it won't be respected even if you
     /// do. The size must not have been set already, and must be page aligned.
     pub fn set_null_segment_size(&mut self, new_null_segment_size: VAddr) {
+        assert!(self.try_set_null_segment_size(new_null_segment_size));
+    }
+
+    /// Fallible version of [Self::set_null_segment_size], for loaders that
+    /// must reject malformed guest binaries rather than panic.
+    pub fn try_set_null_segment_size(&mut self, new_null_segment_size: VAddr) -> bool {
         // TODO?: Maybe this should be replaced with a per-page rwx/callback
         //        setting? Currently we don't properly follow segment
         //        protections, which means that applications can write into
@@ -384,10 +390,15 @@ impl Mem {
         //        this, along with removing this special case.
         assert!(self.null_segment_size == 0);
         assert!(new_null_segment_size.is_multiple_of(PAGE_SIZE));
-        self.vm_allocator
+        if self
+            .vm_allocator
             .allocate(Some(0), new_null_segment_size)
-            .unwrap();
+            .is_err()
+        {
+            return false;
+        }
         self.null_segment_size = new_null_segment_size;
+        true
     }
 
     #[cfg_attr(not(feature = "dynarmic"), allow(dead_code))]

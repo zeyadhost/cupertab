@@ -354,6 +354,8 @@ impl MachO {
         let mut first_segment_base: Option<u32> = None;
         let mut first_read_write_segment_base: Option<u32> = None;
         let mut text_segment_base: Option<u32> = None;
+        let mut text_segment_size: Option<u32> = None;
+        let mut text_segment_fileoff: Option<u32> = None;
         let mut all_sections = Vec::new();
         let mut sym_tab_info: Option<(u32, u32, u32, u32)> = None;
         let mut segment_offsets = Vec::new();
@@ -415,8 +417,8 @@ impl MachO {
                             {
                                 return Err("Malformed Mach-O __PAGEZERO segment");
                             }
-                            if vmsize != 0 {
-                                into_mem.set_null_segment_size(vmsize);
+                            if vmsize != 0 && !into_mem.try_set_null_segment_size(vmsize) {
+                                return Err("Mach-O __PAGEZERO segment does not fit in memory");
                             }
                             false
                         }
@@ -425,6 +427,9 @@ impl MachO {
                                 return Err("Mach-O file has more than one __TEXT segment");
                             }
                             text_segment_base = Some(base);
+                            text_segment_size = Some(vmsize);
+                            text_segment_fileoff =
+                                Some(fileoff.try_into().map_err(|_| OUT_OF_SPACE)?);
                             true
                         }
                         "__DATA" => true,
@@ -637,9 +642,13 @@ impl MachO {
                     }
                     const BAD_ENTRY: &str = "Mach-O entry point is outside the __TEXT segment";
                     let entryoff: u32 = entryoff.try_into().map_err(|_| BAD_ENTRY)?;
+                    let text_offset = entryoff
+                        .checked_sub(text_segment_fileoff.ok_or(BAD_ENTRY)?)
+                        .filter(|offset| text_segment_size.is_some_and(|size| *offset < size))
+                        .ok_or(BAD_ENTRY)?;
                     entry_point_pc = Some(
                         text_segment_base
-                            .and_then(|base| base.checked_add(entryoff))
+                            .and_then(|base| base.checked_add(text_offset))
                             .ok_or(BAD_ENTRY)?,
                     );
                 }
@@ -661,7 +670,9 @@ impl MachO {
                     // address that must lie in a loaded segment.
                     let target = |segment_index: usize, offset: u64| {
                         let vmaddr = *segment_offsets.get(segment_index)?;
-                        let addr = u64::from(vmaddr) + offset + u64::from(slide);
+                        let addr = u64::from(vmaddr)
+                            .checked_add(offset)?
+                            .checked_add(u64::from(slide))?;
                         u32::try_from(addr)
                             .ok()
                             .filter(|&addr| in_segments(&loaded_segments, addr))
@@ -946,6 +957,12 @@ mod tests {
         assert!(matches!(
             load(&bytes),
             Err("Mach-O segment overlaps the null page")
+        ));
+
+        let bytes = macho_with_segments(&[("__PAGEZERO", 0, 0xffff_f000, 0, 0)], 0);
+        assert!(matches!(
+            load(&bytes),
+            Err("Mach-O __PAGEZERO segment does not fit in memory")
         ));
     }
 

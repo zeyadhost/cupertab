@@ -607,6 +607,9 @@ pub fn msg(k: &mut Kernel, obj: KObject, msg: &[u8]) -> Option<Vec<u8>> {
             } else {
                 let (_plane, next) = in_string(msg, ARGS);
                 let (key, next) = in_string(msg, next);
+                if next.checked_add(4).is_none_or(|end| end > msg.len()) {
+                    return err(MIG_BAD_ARGUMENTS);
+                }
                 const K_IO_REGISTRY_ITERATE_PARENTS: u32 = 2;
                 let parents = le(msg, next) & K_IO_REGISTRY_ITERATE_PARENTS != 0;
                 let mut cur = Some(e);
@@ -642,6 +645,9 @@ pub fn msg(k: &mut Kernel, obj: KObject, msg: &[u8]) -> Option<Vec<u8>> {
         // io_registry_entry_get_property_bytes(entry, name, dataCnt)
         (2812, KObject::IoEntry(e)) => {
             let (key, next) = in_string(msg, ARGS);
+            if next.checked_add(4).is_none_or(|end| end > msg.len()) {
+                return err(MIG_BAD_ARGUMENTS);
+            }
             let max = le(msg, next) as usize;
             let mut bytes = match k.iokit.prop(e, &key) {
                 Some(Prop::Data(d)) => d.clone(),

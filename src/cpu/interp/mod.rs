@@ -10,6 +10,8 @@
 //! and VFPv2 (scalar only).
 
 mod arm;
+#[cfg(test)]
+mod bench;
 #[cfg(target_os = "emscripten")]
 mod jit;
 mod native;

@@ -624,24 +624,29 @@ impl Interp {
         };
         if l {
             let mut vals = [0u32; 16];
-            let mut a = addr;
-            for (r, val) in vals.iter_mut().enumerate() {
-                if list & (1 << r) != 0 {
-                    *val = self.read32(mem, a)?;
-                    a = a.wrapping_add(4);
+            if let Some(bytes) = mem.cpu_bytes(addr, 4 * count) {
+                for (r, word) in set_bits(list).zip(bytes.as_chunks::<4>().0) {
+                    vals[r as usize] = u32::from_le_bytes(*word);
+                }
+            } else {
+                for r in set_bits(list) {
+                    vals[r as usize] = self.read32(mem, addr)?;
+                    addr = addr.wrapping_add(4);
                 }
             }
             if w && list & (1 << rn_idx) == 0 {
                 self.set(rn_idx, new_base);
             }
-            for (r, v) in vals.iter().enumerate() {
-                if list & (1 << r) != 0 {
-                    self.set_bx(r as u32, *v);
-                }
+            for r in set_bits(list) {
+                self.set_bx(r, vals[r as usize]);
             }
         } else {
-            for r in 0..16 {
-                if list & (1 << r) != 0 {
+            if let Some(bytes) = mem.cpu_bytes_mut(addr, 4 * count) {
+                for (r, word) in set_bits(list).zip(bytes.as_chunks_mut::<4>().0) {
+                    *word = self.get(r).to_le_bytes();
+                }
+            } else {
+                for r in set_bits(list) {
                     let v = self.get(r);
                     self.write32(mem, addr, v)?;
                     addr = addr.wrapping_add(4);
@@ -962,4 +967,14 @@ pub(super) fn rev16(v: u32) -> u32 {
 }
 pub(super) fn revsh(v: u32) -> u32 {
     ((v as u16).swap_bytes() as i16) as i32 as u32
+}
+
+/// Register numbers in an LDM/STM list, lowest first.
+#[inline(always)]
+fn set_bits(mut list: u32) -> impl Iterator<Item = u32> {
+    std::iter::from_fn(move || {
+        let r = list.trailing_zeros();
+        list &= list.wrapping_sub(1);
+        (r < 32).then_some(r)
+    })
 }

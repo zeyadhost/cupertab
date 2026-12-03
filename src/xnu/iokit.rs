@@ -2370,7 +2370,10 @@ mod tests {
                     )
                 },
             );
-            quad_packet(p, t, [lo.0, lo.1, hi.0, hi.1], color)
+            let mut packet = quad_packet(p, t, [lo.0, lo.1, hi.0, hi.1], color);
+            packet[17] = quad_scale_word(s.2);
+            packet[18] = quad_scale_word(s.3);
+            packet
         };
         let white = [1.0; 4];
         type Case = (&'static str, u32, Box<dyn Fn(&mut Mem, bool)>);

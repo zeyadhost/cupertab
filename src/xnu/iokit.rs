@@ -896,13 +896,15 @@ fn surface_layout_ok(
     bytes_per_element: u32,
 ) -> bool {
     let row = u64::from(width) * u64::from(bytes_per_element);
+    if row > u64::from(bytes_per_row) {
+        return false;
+    }
+    // With row <= bytes_per_row < 2^32 this is below 2^64.
     let last_row_end = match height.checked_sub(1) {
         None => 0,
         Some(rows) => u64::from(rows) * u64::from(bytes_per_row) + row,
     };
-    row <= u64::from(bytes_per_row)
-        && last_row_end <= u64::from(alloc_size)
-        && u64::from(addr) + u64::from(alloc_size) <= 1 << 32
+    last_row_end <= u64::from(alloc_size) && u64::from(addr) + u64::from(alloc_size) <= 1 << 32
 }
 
 /// An MBX2D surface: address, bytes per row, width, and height.
@@ -2126,6 +2128,8 @@ mod tests {
                 "{width}x{height} bpe {bpe} bpr {bpr} alloc {alloc} addr {addr:#x}"
             );
         }
+        // Counterexample: this used to overflow computing the last row's end.
+        assert!(!surface_layout_ok(0x4000, u32::MAX, u32::MAX, u32::MAX, 4, u32::MAX));
         // Zero-width images are held to the same row extent, conservatively.
         assert!(!surface_layout_ok(0x4000, 17, 0, 6, 20, 1));
         // Counterexample: IOSurfaceBytesPerRow smaller than a row of pixels

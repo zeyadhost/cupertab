@@ -133,9 +133,9 @@ fn get_sym_by_idx<'a>(
         return None;
     }
 
-    let symoff = (symoff + idx * 12) as u64;
+    let symoff = u64::from(symoff) + u64::from(idx) * 12;
 
-    cursor.seek(SeekFrom::Start(symoff)).unwrap();
+    cursor.seek(SeekFrom::Start(symoff)).ok()?;
 
     // This is not how you're supposed to use SymbolIter but the parse_symbol()
     // method on it requires the bytestring crate, so...
@@ -222,6 +222,31 @@ impl Reloc {
             }
         }
     }
+}
+
+/// The `count` entries of `entry_size` bytes at `offset` in `bytes`, or an
+/// error if a load command points them outside the file.
+fn file_range(
+    bytes: &[u8],
+    offset: u32,
+    count: u32,
+    entry_size: u32,
+) -> Result<&[u8], &'static str> {
+    let len = u64::from(count) * u64::from(entry_size);
+    let start = usize::try_from(offset).map_err(|_| OUT_OF_FILE)?;
+    let len = usize::try_from(len).map_err(|_| OUT_OF_FILE)?;
+    let end = start.checked_add(len).ok_or(OUT_OF_FILE)?;
+    bytes.get(start..end).ok_or(OUT_OF_FILE)
+}
+
+const OUT_OF_FILE: &str = "Mach-O load command data extends beyond the end of the file";
+const OUTSIDE_SEGMENTS: &str = "Mach-O relocation targets memory outside its loaded segments";
+
+/// Whether `[addr, addr + 4)` lies inside one of the `loaded` segment ranges.
+fn in_segments(loaded: &[(u32, u32)], addr: u32) -> bool {
+    loaded
+        .iter()
+        .any(|&(start, end)| addr >= start && u64::from(addr) + 4 <= u64::from(end))
 }
 
 fn cpu_subtype_to_str(ty: cpu_subtype_t) -> &'static str {
@@ -329,10 +354,14 @@ impl MachO {
         let mut first_segment_base: Option<u32> = None;
         let mut first_read_write_segment_base: Option<u32> = None;
         let mut text_segment_base: Option<u32> = None;
+        let mut text_segment_size: Option<u32> = None;
+        let mut text_segment_fileoff: Option<u32> = None;
         let mut all_sections = Vec::new();
         let mut sym_tab_info: Option<(u32, u32, u32, u32)> = None;
         let mut segment_offsets = Vec::new();
         let mut last_segment_end: u32 = 0;
+        // Guest address ranges of the segments copied into memory.
+        let mut loaded_segments: Vec<(u32, u32)> = Vec::new();
 
         // Info used for the result
         let mut dynamic_libraries = Vec::new();
@@ -355,18 +384,24 @@ impl MachO {
                     sections,
                     ..
                 } => {
-                    let vmaddr: u32 = vmaddr.try_into().unwrap();
-                    let vmsize: u32 = vmsize.try_into().unwrap();
-                    let filesize: u32 = filesize.try_into().unwrap();
+                    const OUT_OF_SPACE: &str =
+                        "Mach-O segment extends beyond the 32-bit address space";
+                    let vmaddr: u32 = vmaddr.try_into().map_err(|_| OUT_OF_SPACE)?;
+                    let vmsize: u32 = vmsize.try_into().map_err(|_| OUT_OF_SPACE)?;
+                    let filesize: u32 = filesize.try_into().map_err(|_| OUT_OF_SPACE)?;
+                    // Every address derived from the segment below is in
+                    // [base, end], so none of that arithmetic can overflow.
+                    let base = vmaddr.checked_add(slide).ok_or(OUT_OF_SPACE)?;
+                    let end = base.checked_add(vmsize).ok_or(OUT_OF_SPACE)?;
 
                     if first_segment_base.is_none() {
-                        first_segment_base = Some(vmaddr + slide);
+                        first_segment_base = Some(base);
                     }
                     if first_read_write_segment_base.is_none()
                         && (initprot & VM_PROT_READ) != 0
                         && (initprot & VM_PROT_WRITE) != 0
                     {
-                        first_read_write_segment_base = Some(vmaddr + slide);
+                        first_read_write_segment_base = Some(base);
                     }
 
                     let load_me = match &*segname {
@@ -374,14 +409,27 @@ impl MachO {
                         "__LINKEDIT" => false,
                         // Zero page needs to be handled seperately.
                         "__PAGEZERO" => {
-                            assert!(vmaddr == 0);
-                            assert!(filesize == 0);
-                            into_mem.set_null_segment_size(vmsize);
+                            if vmaddr != 0
+                                || filesize != 0
+                                || !vmsize.is_multiple_of(crate::mem::PAGE_SIZE)
+                                || into_mem.null_segment_size() != 0
+                                || !loaded_segments.is_empty()
+                            {
+                                return Err("Malformed Mach-O __PAGEZERO segment");
+                            }
+                            if vmsize != 0 && !into_mem.try_set_null_segment_size(vmsize) {
+                                return Err("Mach-O __PAGEZERO segment does not fit in memory");
+                            }
                             false
                         }
                         "__TEXT" => {
-                            assert!(text_segment_base.is_none());
-                            text_segment_base = Some(vmaddr + slide);
+                            if text_segment_base.is_some() {
+                                return Err("Mach-O file has more than one __TEXT segment");
+                            }
+                            text_segment_base = Some(base);
+                            text_segment_size = Some(vmsize);
+                            text_segment_fileoff =
+                                Some(fileoff.try_into().map_err(|_| OUT_OF_SPACE)?);
                             true
                         }
                         "__DATA" => true,
@@ -392,13 +440,14 @@ impl MachO {
                     };
 
                     if load_me {
-                        log_dbg!(
-                            "reserve {} addr {:#x} size {}",
-                            segname,
-                            vmaddr + slide,
-                            vmsize
-                        );
-                        into_mem.reserve(vmaddr + slide, vmsize);
+                        log_dbg!("reserve {} addr {:#x} size {}", segname, base, vmsize);
+                        if vmsize != 0 && base < into_mem.null_segment_size() {
+                            return Err("Mach-O segment overlaps the null page");
+                        }
+                        if !into_mem.try_reserve(base, vmsize) {
+                            return Err("Mach-O segment overlaps memory already in use");
+                        }
+                        loaded_segments.push((base, end));
 
                         // If filesize is less than vmsize, the rest of the
                         // segment should be filled with zeroes. We are assuming
@@ -416,15 +465,14 @@ impl MachO {
                             }
 
                             let src = &bytes[start..end];
-                            let dst =
-                                into_mem.bytes_at_mut(Ptr::from_bits(vmaddr + slide), filesize);
+                            let dst = into_mem.bytes_at_mut(Ptr::from_bits(base), filesize);
                             dst.copy_from_slice(src);
                         }
                     }
 
                     all_sections.extend_from_slice(&sections);
                     segment_offsets.push(vmaddr);
-                    last_segment_end = last_segment_end.max(vmaddr + vmsize + slide);
+                    last_segment_end = last_segment_end.max(end);
                 }
                 LoadCommand::SymTab {
                     symoff,
@@ -455,13 +503,16 @@ impl MachO {
                                 ..
                             } = symbol
                             {
-                                let entry: u32 = entry.try_into().unwrap();
+                                let entry: u32 = entry
+                                    .try_into()
+                                    .map_err(|_| "Mach-O symbol address is not 32-bit")?;
                                 let entry = if desc & N_ARM_THUMB_DEF != 0 {
                                     entry | GuestFunction::THUMB_BIT
                                 } else {
                                     entry
                                 };
-                                exported_symbols.insert(name.to_string(), slide + entry);
+                                exported_symbols
+                                    .insert(name.to_string(), entry.wrapping_add(slide));
                             };
                         }
                     }
@@ -473,20 +524,17 @@ impl MachO {
                     nextrel,
                     ..
                 } => {
-                    let indirectsyms =
-                        &bytes[indirectsymoff as usize..][..nindirectsyms as usize * 4];
+                    let indirectsyms = file_range(bytes, indirectsymoff, nindirectsyms, 4)?;
+                    let extrels = file_range(bytes, extreloff, nextrel, 8)?;
+                    let sym_tab_info =
+                        sym_tab_info.ok_or("Mach-O LC_DYSYMTAB comes before LC_SYMTAB")?;
                     for idx in indirectsyms.chunks(4) {
                         assert!(!is_bigend);
                         let idx = u32::from_le_bytes(idx.try_into().unwrap());
 
                         let mut cursor = cursor.clone();
-                        let sym = get_sym_by_idx(
-                            idx,
-                            sym_tab_info.unwrap(),
-                            is_bigend,
-                            is_64bit,
-                            &mut cursor,
-                        );
+                        let sym =
+                            get_sym_by_idx(idx, sym_tab_info, is_bigend, is_64bit, &mut cursor);
                         indirect_undef_symbols.push(match sym {
                             // apparently used in apps?
                             Some(Symbol::Undefined { name: Some(n), .. }) => Some(String::from(n)),
@@ -500,7 +548,6 @@ impl MachO {
                         })
                     }
 
-                    let extrels = &bytes[extreloff as usize..][..nextrel as usize * 8];
                     for entry in extrels.chunks(8) {
                         let reloc = Reloc::parse(is_bigend, entry.try_into().unwrap());
                         let Reloc::External {
@@ -513,20 +560,19 @@ impl MachO {
                         else {
                             panic!("Unhandled extrel: {reloc:?}")
                         };
-                        let addr = if split_segs {
-                            addr + first_read_write_segment_base.unwrap()
+                        let base = if split_segs {
+                            first_read_write_segment_base
                         } else {
-                            addr + first_segment_base.unwrap()
+                            first_segment_base
                         };
+                        let addr = base
+                            .and_then(|base| base.checked_add(addr))
+                            .filter(|&addr| in_segments(&loaded_segments, addr))
+                            .ok_or(OUTSIDE_SEGMENTS)?;
 
                         let mut cursor = cursor.clone();
-                        let sym = get_sym_by_idx(
-                            sym_idx,
-                            sym_tab_info.unwrap(),
-                            is_bigend,
-                            is_64bit,
-                            &mut cursor,
-                        );
+                        let sym =
+                            get_sym_by_idx(sym_idx, sym_tab_info, is_bigend, is_64bit, &mut cursor);
                         assert_eq!(slide, 0); // TODO
                         match sym {
                             Some(Symbol::Undefined { name: Some(n), .. }) => {
@@ -576,8 +622,9 @@ impl MachO {
                     else {
                         panic!("Unexpected initial thread state in {name:?}: {state:?}");
                     };
-                    // There should only be a single initial thread state.
-                    assert!(entry_point_pc.is_none());
+                    if entry_point_pc.is_some() {
+                        return Err("Mach-O file has more than one entry point");
+                    }
                     entry_point_pc = Some(pc);
                 }
                 // New-style entry point PC command
@@ -590,9 +637,20 @@ impl MachO {
                     }
                     // There should only be a single entry point.
                     // (Presumably an executable won't use both commands?)
-                    assert!(entry_point_pc.is_none());
-                    let entryoff: u32 = entryoff.try_into().unwrap();
-                    entry_point_pc = Some(text_segment_base.unwrap() + entryoff);
+                    if entry_point_pc.is_some() {
+                        return Err("Mach-O file has more than one entry point");
+                    }
+                    const BAD_ENTRY: &str = "Mach-O entry point is outside the __TEXT segment";
+                    let entryoff: u32 = entryoff.try_into().map_err(|_| BAD_ENTRY)?;
+                    let text_offset = entryoff
+                        .checked_sub(text_segment_fileoff.ok_or(BAD_ENTRY)?)
+                        .filter(|offset| text_segment_size.is_some_and(|size| *offset < size))
+                        .ok_or(BAD_ENTRY)?;
+                    entry_point_pc = Some(
+                        text_segment_base
+                            .and_then(|base| base.checked_add(text_offset))
+                            .ok_or(BAD_ENTRY)?,
+                    );
                 }
                 // Used in iOS 3.1+ apps. Also contains info about
                 // weak and lazy binds, but we already handle those.
@@ -604,25 +662,36 @@ impl MachO {
                     ..
                 } => {
                     let rebase_opcodes = Rebase::parse(
-                        &bytes[rebase_off as usize..][..rebase_size as usize],
+                        file_range(bytes, rebase_off, rebase_size, 1)?,
                         size_of::<GuestUSize>(),
                     );
+                    let bind_bytes = file_range(bytes, bind_off, bind_size, 1)?;
+                    // A segment index and offset from the opcodes, as a slid
+                    // address that must lie in a loaded segment.
+                    let target = |segment_index: usize, offset: u64| {
+                        let vmaddr = *segment_offsets.get(segment_index)?;
+                        let addr = u64::from(vmaddr)
+                            .checked_add(offset)?
+                            .checked_add(u64::from(slide))?;
+                        u32::try_from(addr)
+                            .ok()
+                            .filter(|&addr| in_segments(&loaded_segments, addr))
+                    };
 
                     for symb in rebase_opcodes {
                         match symb.symbol_type {
                             BindSymbolType::Pointer => {
-                                let addr = segment_offsets[symb.segment_index]
-                                    + symb.symbol_offset as u32
-                                    + slide;
+                                let addr = target(symb.segment_index, symb.symbol_offset as u64)
+                                    .ok_or(OUTSIDE_SEGMENTS)?;
                                 let original_location = Ptr::from_bits(addr);
                                 let old: u32 = into_mem.read(original_location);
                                 log_dbg!(
                                     "Pointer rebase at {:#x} from {:#x} to {:#x}",
                                     addr,
                                     old,
-                                    old + slide
+                                    old.wrapping_add(slide)
                                 );
-                                into_mem.write(original_location, old + slide);
+                                into_mem.write(original_location, old.wrapping_add(slide));
                             }
                             _ => unimplemented!(
                                 "Unhandled DyldInfo rebase symbol type: {:?}",
@@ -631,16 +700,12 @@ impl MachO {
                         }
                     }
 
-                    let bind_opcodes = Bind::parse(
-                        &bytes[bind_off as usize..][..bind_size as usize],
-                        size_of::<GuestUSize>(),
-                    );
+                    let bind_opcodes = Bind::parse(bind_bytes, size_of::<GuestUSize>());
                     for symb in bind_opcodes {
                         match symb.symbol_type {
                             BindSymbolType::Pointer => {
-                                let addr = segment_offsets[symb.segment_index]
-                                    + symb.symbol_offset as u32
-                                    + slide;
+                                let addr = target(symb.segment_index, symb.symbol_offset as u64)
+                                    .ok_or(OUTSIDE_SEGMENTS)?;
                                 log_dbg!("Pointer bind: {:#x} -> {}", addr, symb.name);
                                 external_relocations.push((addr, symb.name));
                             }
@@ -660,9 +725,16 @@ impl MachO {
             .map(|section| {
                 let section = &**section;
 
+                const BAD_SECTION: &str = "Mach-O section extends beyond the 32-bit address space";
                 let name = section.sectname.clone();
-                let addr: u32 = TryInto::<u32>::try_into(section.addr).unwrap() + slide;
-                let size: u32 = section.size.try_into().unwrap();
+                let addr: u32 = u32::try_from(section.addr)
+                    .ok()
+                    .and_then(|addr| addr.checked_add(slide))
+                    .ok_or(BAD_SECTION)?;
+                let size: u32 = section.size.try_into().map_err(|_| BAD_SECTION)?;
+                if addr.checked_add(size).is_none() {
+                    return Err(BAD_SECTION);
+                }
                 let type_ = section.flags.sect_type();
 
                 log_dbg!(
@@ -684,27 +756,36 @@ impl MachO {
                     S_NON_LAZY_SYMBOL_POINTERS => (ST::NonLazySymbolPointers, Some(4)),
                     _ => (ST::Normal, None),
                 };
-                let dyld_indirect_symbol_info = dyld_entry_size.map(|entry_size| {
-                    let indirect_start = section.reserved1 as usize;
-                    assert!(size.is_multiple_of(entry_size));
-                    let indirect_count = (size / entry_size) as usize;
-                    let indirects = &mut indirect_undef_symbols[indirect_start..][..indirect_count];
-                    let syms = indirects.iter_mut().map(|sym| sym.take()).collect();
-                    DyldIndirectSymbolInfo {
-                        entry_size,
-                        indirect_undef_symbols: syms,
-                    }
-                });
+                let dyld_indirect_symbol_info = dyld_entry_size
+                    .map(|entry_size| {
+                        const BAD_INDIRECT: &str =
+                            "Mach-O indirect symbol section does not match the symbol table";
+                        if entry_size == 0 || !size.is_multiple_of(entry_size) {
+                            return Err(BAD_INDIRECT);
+                        }
+                        let indirect_start = section.reserved1 as usize;
+                        let indirect_count = (size / entry_size) as usize;
+                        let indirects = indirect_start
+                            .checked_add(indirect_count)
+                            .and_then(|end| indirect_undef_symbols.get_mut(indirect_start..end))
+                            .ok_or(BAD_INDIRECT)?;
+                        let syms = indirects.iter_mut().map(|sym| sym.take()).collect();
+                        Ok(DyldIndirectSymbolInfo {
+                            entry_size,
+                            indirect_undef_symbols: syms,
+                        })
+                    })
+                    .transpose()?;
 
-                Section {
+                Ok(Section {
                     name,
                     addr,
                     size,
                     type_,
                     dyld_indirect_symbol_info,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, &'static str>>()?;
 
         Ok(MachO {
             name,
@@ -767,6 +848,188 @@ mod tests {
         put(&mut bytes, 68, 5); // maxprot
         put(&mut bytes, 72, 5); // initprot
         bytes
+    }
+
+    /// A Mach-O file with one `LC_SEGMENT` per entry: name, vmaddr, vmsize,
+    /// fileoff and filesize.
+    fn macho_with_segments(segments: &[(&str, u32, u32, u32, u32)], len: usize) -> Vec<u8> {
+        let commands = 56 * segments.len();
+        let mut bytes = vec![0u8; len.max(28 + commands)];
+        let put = |bytes: &mut [u8], at: usize, value: u32| {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put(&mut bytes, 0, 0xfeedface); // MH_MAGIC
+        put(&mut bytes, 4, mach_object::CPU_TYPE_ARM as u32);
+        put(&mut bytes, 8, mach_object::CPU_SUBTYPE_ARM_V6 as u32);
+        put(&mut bytes, 12, mach_object::MH_EXECUTE);
+        put(&mut bytes, 16, segments.len() as u32);
+        put(&mut bytes, 20, commands as u32);
+        for (i, &(name, vmaddr, vmsize, fileoff, filesize)) in segments.iter().enumerate() {
+            let at = 28 + 56 * i;
+            put(&mut bytes, at, mach_object::LC_SEGMENT);
+            put(&mut bytes, at + 4, 56);
+            bytes[at + 8..at + 8 + name.len()].copy_from_slice(name.as_bytes());
+            put(&mut bytes, at + 24, vmaddr);
+            put(&mut bytes, at + 28, vmsize);
+            put(&mut bytes, at + 32, fileoff);
+            put(&mut bytes, at + 36, filesize);
+            put(&mut bytes, at + 40, 3); // maxprot
+            put(&mut bytes, at + 44, 3); // initprot
+        }
+        bytes
+    }
+
+    fn load(bytes: &[u8]) -> Result<MachO, &'static str> {
+        MachO::load_from_bytes(bytes, &mut Mem::new(), "test".into(), 0)
+    }
+
+    #[test]
+    fn overlapping_segments_are_an_error_not_a_panic() {
+        // Used to panic when reserving the second segment's pages. The
+        // overlap is a single byte that only page rounding of the second
+        // segment's start reveals.
+        let bytes = macho_with_segments(
+            &[
+                ("__TEXT", 0x4000, 0x1001, 0, 0),
+                ("__DATA", 0x5800, 0x100, 0, 0),
+            ],
+            0,
+        );
+        assert!(matches!(
+            load(&bytes),
+            Err("Mach-O segment overlaps memory already in use")
+        ));
+        let bytes = macho_with_segments(
+            &[
+                ("__TEXT", 0x4000, 0x1000, 0, 0),
+                ("__DATA", 0x5000, 0x100, 0, 0),
+            ],
+            0,
+        );
+        assert!(load(&bytes).is_ok());
+    }
+
+    #[test]
+    fn segment_wrapping_the_address_space_is_an_error_not_a_panic() {
+        let bytes = macho_with_segments(&[("__DATA", 0xffff_f000, 0x2000, 0, 0)], 0);
+        assert!(matches!(
+            load(&bytes),
+            Err("Mach-O segment extends beyond the 32-bit address space")
+        ));
+    }
+
+    #[test]
+    fn duplicate_text_and_bad_pagezero_are_errors_not_panics() {
+        let bytes = macho_with_segments(
+            &[
+                ("__TEXT", 0x4000, 0x1000, 0, 0),
+                ("__TEXT", 0x8000, 0x1000, 0, 0),
+            ],
+            0,
+        );
+        assert!(matches!(
+            load(&bytes),
+            Err("Mach-O file has more than one __TEXT segment")
+        ));
+        for segments in [
+            &[("__PAGEZERO", 0x1000, 0x1000, 0, 0)][..],
+            &[("__PAGEZERO", 0, 0x1234, 0, 0)],
+            &[
+                ("__PAGEZERO", 0, 0x1000, 0, 0),
+                ("__PAGEZERO", 0, 0x1000, 0, 0),
+            ],
+            // Used to panic reserving a null page that __TEXT already holds.
+            &[("__TEXT", 0, 0x1000, 0, 0), ("__PAGEZERO", 0, 0x1000, 0, 0)],
+        ] {
+            let bytes = macho_with_segments(segments, 0);
+            assert!(matches!(
+                load(&bytes),
+                Err("Malformed Mach-O __PAGEZERO segment")
+            ));
+        }
+        let bytes = macho_with_segments(
+            &[
+                ("__PAGEZERO", 0, 0x4000, 0, 0),
+                ("__DATA", 0x3000, 0x1000, 0, 0),
+            ],
+            0,
+        );
+        assert!(matches!(
+            load(&bytes),
+            Err("Mach-O segment overlaps the null page")
+        ));
+
+        let bytes = macho_with_segments(&[("__PAGEZERO", 0, 0xffff_f000, 0, 0)], 0);
+        assert!(matches!(
+            load(&bytes),
+            Err("Mach-O __PAGEZERO segment does not fit in memory")
+        ));
+    }
+
+    #[test]
+    fn file_range_stays_inside_the_file() {
+        let bytes = [0u8; 64];
+        assert_eq!(file_range(&bytes, 16, 4, 12).unwrap().len(), 48);
+        assert_eq!(file_range(&bytes, 64, 0, 8).unwrap().len(), 0);
+        assert!(file_range(&bytes, 16, 5, 12).is_err());
+        assert!(file_range(&bytes, 65, 0, 1).is_err());
+        assert!(file_range(&bytes, u32::MAX, u32::MAX, u32::MAX).is_err());
+    }
+
+    /// Property: whatever the segment fields say, loading never panics, and
+    /// a successful load maps segments that are disjoint, inside the address
+    /// space, and copied from inside the file.
+    #[test]
+    fn arbitrary_segment_fields_load_or_fail_cleanly() {
+        let mut state = 0x853c_49e6_748f_ea9bu64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let r = (state >> 32) as u32;
+            match r % 8 {
+                0 => 0,
+                1 => u32::MAX - (r >> 28),
+                2 => 0x1000 * (r >> 24),
+                3 => r >> 20,
+                _ => 0x4000 + (r >> 16),
+            }
+        };
+        let names = ["__TEXT", "__DATA", "__PAGEZERO", "__LINKEDIT"];
+        let mut loaded = 0;
+        for case in 0..20_000u32 {
+            let segments: Vec<_> = (0..2 + case % 3)
+                .map(|i| {
+                    let name = names[((case >> (2 * i)) % 4) as usize];
+                    (name, next(), next(), next() % 0x400, next() % 0x400)
+                })
+                .collect();
+            let bytes = macho_with_segments(&segments, 0x300);
+            let Ok(macho) = load(&bytes) else {
+                continue;
+            };
+            loaded += 1;
+            let mut ranges: Vec<(u64, u64)> = segments
+                .iter()
+                .filter(|s| s.0 == "__TEXT" || s.0 == "__DATA")
+                .map(|&(_, addr, size, offset, file_size)| {
+                    assert!(
+                        file_size == 0
+                            || u64::from(offset) + u64::from(file_size) <= bytes.len() as u64
+                    );
+                    assert!(file_size <= size);
+                    (u64::from(addr), u64::from(addr) + u64::from(size))
+                })
+                .filter(|r| r.0 != r.1)
+                .collect();
+            ranges.sort();
+            for pair in ranges.windows(2) {
+                assert!(pair[0].1 <= pair[1].0, "{segments:x?}");
+            }
+            assert!(ranges.iter().all(|r| r.1 <= 1 << 32));
+            drop(macho);
+        }
+        assert!(loaded > 1000, "only {loaded} loads succeeded");
     }
 
     #[test]

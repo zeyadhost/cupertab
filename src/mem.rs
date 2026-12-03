@@ -377,6 +377,12 @@ impl Mem {
     /// this outside of binary loading, and it won't be respected even if you
     /// do. The size must not have been set already, and must be page aligned.
     pub fn set_null_segment_size(&mut self, new_null_segment_size: VAddr) {
+        assert!(self.try_set_null_segment_size(new_null_segment_size));
+    }
+
+    /// Fallible version of [Self::set_null_segment_size], for loaders that
+    /// must reject malformed guest binaries rather than panic.
+    pub fn try_set_null_segment_size(&mut self, new_null_segment_size: VAddr) -> bool {
         // TODO?: Maybe this should be replaced with a per-page rwx/callback
         //        setting? Currently we don't properly follow segment
         //        protections, which means that applications can write into
@@ -384,10 +390,15 @@ impl Mem {
         //        this, along with removing this special case.
         assert!(self.null_segment_size == 0);
         assert!(new_null_segment_size.is_multiple_of(PAGE_SIZE));
-        self.vm_allocator
+        if self
+            .vm_allocator
             .allocate(Some(0), new_null_segment_size)
-            .unwrap();
+            .is_err()
+        {
+            return false;
+        }
         self.null_segment_size = new_null_segment_size;
+        true
     }
 
     #[cfg_attr(not(feature = "dynarmic"), allow(dead_code))]
@@ -867,17 +878,33 @@ impl Mem {
         String::from_iter(iter)
     }
 
-    /// Permanently mark a region of address space as being unusable to the
-    /// memory allocator.
-    pub fn reserve(&mut self, base: VAddr, size: GuestUSize) {
+    /// Permanently marks the pages covering a region at a fixed address as
+    /// unusable to the memory allocator, or reports that some are already in
+    /// use or that the region does not fit in the address space.
+    pub fn try_reserve(&mut self, base: VAddr, size: GuestUSize) -> bool {
         #[cfg(target_os = "emscripten")]
         let base = host_index(base) as VAddr;
         #[cfg(target_os = "emscripten")]
-        assert!(
-            base as u64 + size as u64 <= (WINDOW_SIZE as u64) - WINDOW_TOP_RESERVED as u64,
-            "Region {base:#x}+{size:#x} does not fit in the WebAssembly guest memory window"
-        );
-        self.vm_allocator.allocate(Some(base), size).unwrap();
+        let limit = (WINDOW_SIZE as u64) - WINDOW_TOP_RESERVED as u64;
+        #[cfg(not(target_os = "emscripten"))]
+        let limit = 1u64 << 32;
+        if size == 0 {
+            return true;
+        }
+        // Reserve whole pages covering every byte of the region; the
+        // allocator rounds the base down and the size up.
+        let page_base = base & !PAGE_SIZE_ALIGN_MASK;
+        let end = u64::from(base) + u64::from(size);
+        let rounded_end = end.next_multiple_of(u64::from(PAGE_SIZE));
+        if end > limit || rounded_end > 1u64 << 32 {
+            return false;
+        }
+        let Ok(covering_size) = GuestUSize::try_from(rounded_end - u64::from(page_base)) else {
+            return false;
+        };
+        self.vm_allocator
+            .allocate(Some(page_base), covering_size)
+            .is_ok()
     }
 
     /// Returns a mutable references to the vm allocator and either the

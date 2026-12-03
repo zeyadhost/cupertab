@@ -10,7 +10,7 @@
 
 use super::bsd::Ret;
 use super::vm::Prot;
-use super::{read_bytes, read_u32, write_bytes, write_u32, Block, Kernel};
+use super::{read_bytes, read_u32, write_bytes, write_u32, Block, Kernel, Mem};
 use crate::mem::Ptr;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -21,6 +21,8 @@ pub const KERN_NO_SPACE: u32 = 3;
 pub const KERN_INVALID_NAME: u32 = 15;
 pub const KERN_ALREADY_IN_SET: u32 = 11;
 pub const MACH_SEND_INVALID_DEST: u32 = 0x10000003;
+pub const MACH_SEND_MSG_TOO_SMALL: u32 = 0x10000008;
+pub const MACH_SEND_INVALID_MEMORY: u32 = 0x1000000c;
 pub const MACH_RCV_TIMED_OUT: u32 = 0x10004003;
 pub const MACH_RCV_TOO_LARGE: u32 = 0x10004004;
 /// Disposition of a received send right.
@@ -283,11 +285,14 @@ impl Kernel {
         let id = le(msg, 20);
         // Port descriptors of complex messages come before the NDR record.
         let descs = if le(msg, 0) & 0x80000000 != 0 {
-            4 + 12 * le(msg, 24) as usize
+            msg.get(24..28)
+                .and_then(|count| 12usize.checked_mul(le(count, 0) as usize))
+                .and_then(|size| size.checked_add(4))
+                .unwrap_or(usize::MAX)
         } else {
             0
         };
-        if msg.len() < 24 + descs {
+        if msg.len().saturating_sub(24) < descs {
             return Some(reply(msg, &[KERN_INVALID_ARGUMENT], &[]));
         }
         // The guest sizes the request, so a word past its end reads as 0.
@@ -736,6 +741,13 @@ impl Kernel {
         const MACH_RCV_MSG: u32 = 2;
         const MACH_RCV_TIMEOUT: u32 = 0x100;
         if option & MACH_SEND_MSG != 0 {
+            let null_size = self.mem.null_segment_size();
+            if let Err(kr) = check_send_header(msg, send_size, null_size) {
+                return Some(kr);
+            }
+            if !guest_memory_ok(&self.mem, msg, send_size, null_size) {
+                return Some(MACH_SEND_INVALID_MEMORY);
+            }
             let request = self
                 .mem
                 .bytes_at(Ptr::<u8, false>::from_bits(msg), send_size);
@@ -764,6 +776,11 @@ impl Kernel {
             // MIG clients leave msgh_size to the kernel, which sets it from
             // the send size.
             data[4..8].copy_from_slice(&send_size.to_le_bytes());
+            // Receivers rely on this shape, so a complex message whose
+            // descriptors don't fit is refused here rather than queued.
+            if !is_well_formed_message(&data) {
+                return Some(MACH_SEND_MSG_TOO_SMALL);
+            }
             // Swap remote/local for the receiver's view, as the kernel does.
             data[8..12].copy_from_slice(&local.to_le_bytes());
             data[12..16].copy_from_slice(&remote.to_le_bytes());
@@ -775,6 +792,11 @@ impl Kernel {
                     .to_le_bytes(),
             );
             translate_descriptors(&mut data);
+            if ool_descriptors(&data)
+                .any(|(_, addr, size)| !guest_memory_ok(&self.mem, addr, size, null_size))
+            {
+                return Some(MACH_SEND_INVALID_MEMORY);
+            }
             if let Some(obj) = port.kobject.clone() {
                 if let Some(rep) = self.kernel_msg(obj, &read_bytes(&self.mem, msg, send_size)) {
                     if local != 0 {
@@ -962,6 +984,11 @@ impl Kernel {
                     return Some(MACH_RCV_TOO_LARGE);
                 }
                 let (mut m, sender, ool) = p.queue.pop_front().unwrap();
+                debug_assert!(
+                    is_well_formed_message(&m),
+                    "malformed queued Mach message: {:x?}",
+                    &m[..m.len().min(32)]
+                );
                 if sender != self.pid {
                     // Another task's memory: give the receiver its own copy.
                     let offsets: Vec<usize> = ool_descriptors(&m).map(|(o, _, _)| o).collect();
@@ -1154,11 +1181,8 @@ fn translate_descriptors(m: &mut [u8]) {
     if m.len() < 28 || le(m, 0) & 0x80000000 == 0 {
         return;
     }
-    for i in 0..le(m, 24) as usize {
+    for i in 0..(le(m, 24) as usize).min(descriptor_capacity(m)) {
         let o = 28 + i * 12;
-        if o + 12 > m.len() {
-            return;
-        }
         let at = match m[o + 11] {
             0 => o + 10, // MACH_MSG_PORT_DESCRIPTOR
             2 => o + 10, // MACH_MSG_OOL_PORTS_DESCRIPTOR
@@ -1168,22 +1192,69 @@ fn translate_descriptors(m: &mut [u8]) {
     }
 }
 
+/// Why `mach_msg` must refuse to send `send_size` bytes from `msg`, if it
+/// must: the header has to fit, the size has to be a whole number of words
+/// (receivers append a word-aligned trailer), and the bytes have to be
+/// addressable guest memory outside the null page.
+fn check_send_header(msg: u32, send_size: u32, null_size: u32) -> Result<(), u32> {
+    if send_size < 24 || !send_size.is_multiple_of(4) {
+        return Err(MACH_SEND_MSG_TOO_SMALL);
+    }
+    if !guest_range_ok(msg, send_size, null_size) {
+        return Err(MACH_SEND_INVALID_MEMORY);
+    }
+    Ok(())
+}
+
+/// Whether `[addr, addr + size)` lies in the 32-bit address space and, unless
+/// empty, above the null page.
+fn guest_range_ok(addr: u32, size: u32, null_size: u32) -> bool {
+    size == 0 || (addr >= null_size && addr.checked_add(size - 1).is_some())
+}
+
+/// Whether the bytes are in the guest address space and in the host backing
+/// memory. On Emscripten, valid high stack addresses are folded by the memory
+/// implementation before this check.
+fn guest_memory_ok(mem: &Mem, addr: u32, size: u32, null_size: u32) -> bool {
+    guest_range_ok(addr, size, null_size)
+        && (size == 0
+            || mem
+                .get_bytes_fallible(Ptr::<u8, false>::from_bits(addr).cast(), size)
+                .is_some())
+}
+
+/// The shape every queued message must have when it is received: a whole
+/// header, a word-aligned length that `msgh_size` agrees with (the trailer is
+/// written right after it), and, for a complex message, room for every
+/// descriptor it declares.
+fn is_well_formed_message(m: &[u8]) -> bool {
+    m.len() >= 24
+        && m.len().is_multiple_of(4)
+        && le(m, 4) as usize == m.len()
+        && (le(m, 0) & 0x80000000 == 0
+            || (m.len() >= 28 && descriptor_capacity(m) >= le(m, 24) as usize))
+}
+
+/// How many 12-byte descriptors fit after a complex message's count word.
+fn descriptor_capacity(m: &[u8]) -> usize {
+    m.len().saturating_sub(28) / 12
+}
+
 /// The out-of-line memory and port array descriptors of a complex message:
 /// each one's offset in the message, address and size in bytes.
 fn ool_descriptors(m: &[u8]) -> impl Iterator<Item = (usize, u32, u32)> + '_ {
     const MACH_MSG_OOL_DESCRIPTOR: u32 = 1;
     const MACH_MSG_OOL_PORTS_DESCRIPTOR: u32 = 2;
     const MACH_MSG_OOL_VOLATILE_DESCRIPTOR: u32 = 3;
+    // The count is the sender's word, so only descriptors inside the message
+    // are visited however large it claims to be.
     let count = if m.len() >= 28 && le(m, 0) & 0x80000000 != 0 {
-        le(m, 24) as usize
+        (le(m, 24) as usize).min(descriptor_capacity(m))
     } else {
         0
     };
     (0..count).filter_map(move |i| {
         let o = 28 + i * 12;
-        if o + 12 > m.len() {
-            return None;
-        }
         // address, size (or port count), then flags with the type on top.
         match le(m, o + 8) >> 24 {
             MACH_MSG_OOL_DESCRIPTOR | MACH_MSG_OOL_VOLATILE_DESCRIPTOR => {
@@ -1601,6 +1672,103 @@ pub fn bsd_extra(k: &mut Kernel, num: u32) -> Option<Ret> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn words(ws: &[u32]) -> Vec<u8> {
+        ws.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn send_header_checks_size_alignment_and_extent() {
+        let null = 0x1000;
+        assert_eq!(check_send_header(0x4000, 24, null), Ok(()));
+        assert_eq!(
+            check_send_header(0x4000, 20, null),
+            Err(MACH_SEND_MSG_TOO_SMALL)
+        );
+        assert_eq!(
+            check_send_header(0x4000, 26, null),
+            Err(MACH_SEND_MSG_TOO_SMALL)
+        );
+        assert_eq!(
+            check_send_header(0x10, 24, null),
+            Err(MACH_SEND_INVALID_MEMORY)
+        );
+        // Counterexample: this used to wrap past the end of guest memory.
+        assert_eq!(
+            check_send_header(0xffff_fff0, 32, null),
+            Err(MACH_SEND_INVALID_MEMORY)
+        );
+        assert_eq!(check_send_header(0xffff_ffe8, 24, null), Ok(()));
+    }
+
+    /// Property: an accepted send is a whole, word-aligned header in
+    /// addressable memory above the null page.
+    #[test]
+    fn accepted_sends_are_in_bounds() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u32
+        };
+        for _ in 0..100_000 {
+            let edge = |r: u32| if r & 1 == 0 { r } else { u32::MAX - (r >> 20) };
+            let (msg, size) = (edge(next()), next() >> (next() % 32));
+            let null = 0x1000 * (next() % 4);
+            if check_send_header(msg, size, null).is_ok() {
+                assert!(size >= 24 && size % 4 == 0);
+                assert!(msg >= null);
+                assert!(u64::from(msg) + u64::from(size) <= 1 << 32);
+            }
+        }
+    }
+
+    #[test]
+    fn descriptor_count_is_bounded_by_the_message() {
+        // Counterexample: a complex message claiming u32::MAX descriptors
+        // used to make ool_descriptors step through every one of them.
+        let mut m = words(&[0x8000_0000, 40, 0, 0, 0, 0, u32::MAX, 0, 0, 1 << 24]);
+        assert_eq!(descriptor_capacity(&m), 1);
+        assert_eq!(ool_descriptors(&m).count(), 1);
+        translate_descriptors(&mut m);
+        assert!(!is_well_formed_message(&m));
+        m[24..28].copy_from_slice(&1u32.to_le_bytes());
+        assert!(is_well_formed_message(&m));
+    }
+
+    #[test]
+    fn kernel_built_messages_are_well_formed() {
+        let request = words(&[0x1513, 32, 0x503, 0x607, 0, 1000, 0, 1]);
+        for message in [
+            reply(&request, &[], &[]),
+            reply(&request, &[1, 2, 3], &[]),
+            reply(&request, &[], &[(0x703, MACH_MSG_TYPE_PORT_SEND)]),
+            reply(
+                &request,
+                &[7],
+                &[(0x703, MACH_MSG_TYPE_PORT_SEND), (0x803, 0)],
+            ),
+            ool_reply(&request, 0x4000, 10, 1 << 24),
+            graphics_key_message(0x503, 1, 10, 'a'),
+            graphics_key_message(0x503, 1, 11, '𝄞'),
+        ] {
+            assert!(is_well_formed_message(&message), "{message:x?}");
+        }
+    }
+
+    #[test]
+    fn malformed_messages_are_rejected() {
+        for message in [
+            Vec::new(),
+            words(&[0, 24, 0, 0, 0]),
+            words(&[0, 28, 0, 0, 0, 0]),
+            [words(&[0, 26, 0, 0, 0, 0]), vec![0, 0]].concat(),
+            words(&[0x8000_0000, 24, 0, 0, 0, 0]),
+        ] {
+            assert!(!is_well_formed_message(&message), "{message:x?}");
+        }
+    }
 
     #[test]
     fn graphics_key_message_encodes_utf16_and_targets_the_receive_port() {

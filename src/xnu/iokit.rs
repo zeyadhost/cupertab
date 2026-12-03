@@ -108,6 +108,10 @@ impl VSync {
 }
 
 /// An IOSurface: pixels in guest memory, shared by every client.
+///
+/// Drawing relies on [Surface::layout_ok]: every row fits in `bytes_per_row`,
+/// every pixel lies inside `alloc_size`, and the allocation does not wrap
+/// around the 32-bit address space.
 pub struct Surface {
     /// The process whose memory holds the pixels.
     pub pid: u32,
@@ -336,13 +340,23 @@ fn serialize(p: &Prop, out: &mut String) {
 
 /// A MIG `c_string` argument (offset, count, characters padded to 4 bytes)
 /// at `off`; returns it and the offset after it.
+/// The sender controls the count, so a truncated string reads as far as the
+/// message goes and the next offset never passes the end of the message.
 fn in_string(msg: &[u8], off: usize) -> (String, usize) {
-    let cnt = le(msg, off + 4) as usize;
-    let start = (off + 8).min(msg.len());
-    let bytes = &msg[start..(start + cnt).min(msg.len())];
+    let cnt = off
+        .checked_add(4)
+        .and_then(|o| msg.get(o..o.checked_add(4)?))
+        .map_or(0, |c| le(c, 0) as usize);
+    let start = off.saturating_add(8).min(msg.len());
+    let bytes = &msg[start..start.saturating_add(cnt).min(msg.len())];
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let s = String::from_utf8_lossy(&bytes[..end]).into_owned();
-    (s, off + 8 + cnt.div_ceil(4) * 4)
+    let next = cnt
+        .div_ceil(4)
+        .checked_mul(4)
+        .and_then(|padded| start.checked_add(padded))
+        .map_or(msg.len(), |next| next.min(msg.len()));
+    (s, next)
 }
 
 /// Reply body for a routine with one `c_string` out argument.
@@ -852,6 +866,39 @@ fn mbx_method(k: &mut Kernel, selector: u32, scalars: &[u64]) -> Option<(Vec<u64
     })
 }
 
+impl Surface {
+    /// Whether every pixel of a `width` x `height` image lies inside the
+    /// allocation, which itself fits in the 32-bit guest address space.
+    pub fn layout_ok(&self) -> bool {
+        surface_layout_ok(
+            self.addr,
+            self.alloc_size,
+            self.width,
+            self.height,
+            self.bytes_per_row,
+            self.bytes_per_element,
+        )
+    }
+}
+
+fn surface_layout_ok(
+    addr: u32,
+    alloc_size: u32,
+    width: u32,
+    height: u32,
+    bytes_per_row: u32,
+    bytes_per_element: u32,
+) -> bool {
+    let row = u64::from(width) * u64::from(bytes_per_element);
+    let last_row_end = match height.checked_sub(1) {
+        None => 0,
+        Some(rows) => u64::from(rows) * u64::from(bytes_per_row) + row,
+    };
+    row <= u64::from(bytes_per_row)
+        && last_row_end <= u64::from(alloc_size)
+        && u64::from(addr) + u64::from(alloc_size) <= 1 << 32
+}
+
 /// An MBX2D surface: address, bytes per row, width, and height.
 type MbxSurface = (u32, u32, u32, u32);
 
@@ -860,9 +907,10 @@ fn mbx_surface_info(k: &Kernel, id: u32) -> Option<&Surface> {
         .and_then(|i| k.iokit.surfaces.get(i as usize))
 }
 
+/// Only surfaces whose every pixel is in bounds are drawn to or read from.
 fn mbx_surface(k: &Kernel, id: u32) -> Option<MbxSurface> {
     mbx_surface_info(k, id)
-        .filter(|s| s.bytes_per_element == 4)
+        .filter(|s| s.bytes_per_element == 4 && s.layout_ok())
         .map(|s| (s.addr, s.bytes_per_row, s.width, s.height))
 }
 
@@ -1230,15 +1278,19 @@ fn surface_method(
             let width = int_prop("IOSurfaceWidth").unwrap_or(0);
             let height = int_prop("IOSurfaceHeight").unwrap_or(0);
             let bytes_per_element = int_prop("IOSurfaceBytesPerElement").unwrap_or(4);
+            let row = width.checked_mul(bytes_per_element)?;
             let bytes_per_row = int_prop("IOSurfaceBytesPerRow")
-                .unwrap_or(width * bytes_per_element)
-                .next_multiple_of(16);
+                .unwrap_or(row)
+                .checked_next_multiple_of(16)?;
+            if row > bytes_per_row {
+                return None;
+            }
             let alloc_size = int_prop("IOSurfaceAllocSize")
                 .unwrap_or(0)
                 .max(bytes_per_row.checked_mul(height)?);
             let pixel_format = int_prop("IOSurfacePixelFormat").unwrap_or(0);
             let pages = alloc_size.checked_add(0xfff)? & !0xfff;
-            let addr = k.vm_allocate(0, pages + 0x1000, 0, 1, "IOSurface")?;
+            let addr = k.vm_allocate(0, pages.checked_add(0x1000)?, 0, 1, "IOSurface")?;
             let surface = Surface {
                 pid: k.pid,
                 addr,
@@ -1286,10 +1338,16 @@ fn surface_method(
                 return None;
             };
             // The last row may stop at the image's edge.
-            let row = width.checked_mul(bytes_per_element)?;
             if height == 0
-                || row > bytes_per_row
-                || bytes_per_row.checked_mul(height - 1)?.checked_add(row)? > alloc_size
+                || addr < k.mem.null_segment_size()
+                || !surface_layout_ok(
+                    addr,
+                    alloc_size,
+                    width,
+                    height,
+                    bytes_per_row,
+                    bytes_per_element,
+                )
             {
                 return None;
             }
@@ -2011,6 +2069,64 @@ mod tests {
         mbx_copy_rgb555(&mut mem, src, dst, (0, 0), (0, 0), (1, 2));
 
         assert_eq!(read_bytes(&mem, ARENA, 8), [0, 0, 255, 255, 255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn in_string_never_reads_or_points_past_the_message() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..20_000 {
+            let len = rng.below(48) as usize;
+            let mut msg: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+            let off = rng.below(56) as usize;
+            if off + 8 <= len && rng.below(2) == 0 {
+                let cnt = [0, 3, 4, u32::MAX, rng.below(64)][rng.below(5) as usize];
+                msg[off + 4..off + 8].copy_from_slice(&cnt.to_le_bytes());
+            }
+            let (s, next) = in_string(&msg, off);
+            assert!(next <= msg.len());
+            assert!(s.len() <= 3 * msg.len().saturating_sub(off));
+        }
+        // A well-formed string is read in full and skips its padding.
+        let mut msg = vec![0u8; 8];
+        msg[4] = 6;
+        msg.extend(b"hello\0\0\0abcd");
+        assert_eq!(in_string(&msg, 0), ("hello".into(), 16));
+    }
+
+    /// Property: `surface_layout_ok` holds exactly when every pixel of the
+    /// image, row by row, lies inside the allocation.
+    #[test]
+    fn surface_layout_matches_pixel_by_pixel_bounds() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for _ in 0..20_000 {
+            let width = rng.below(8) + 1;
+            let height = rng.below(9);
+            let bpe = [1, 2, 4][rng.below(3) as usize];
+            let bpr = rng.below(40);
+            let alloc = rng.below(300);
+            let addr = [0x4000, u32::MAX - rng.below(300)][rng.below(2) as usize];
+            let every_pixel_inside = (0..height).all(|y| {
+                (0..width).all(|x| {
+                    u64::from(y) * u64::from(bpr) + u64::from(x + 1) * u64::from(bpe)
+                        <= u64::from(alloc)
+                        && u64::from(x + 1) * u64::from(bpe) <= u64::from(bpr)
+                })
+            });
+            let row_ok = u64::from(width) * u64::from(bpe) <= u64::from(bpr);
+            let fits = u64::from(addr) + u64::from(alloc) <= 1 << 32;
+            assert_eq!(
+                surface_layout_ok(addr, alloc, width, height, bpr, bpe),
+                every_pixel_inside && row_ok && fits,
+                "{width}x{height} bpe {bpe} bpr {bpr} alloc {alloc} addr {addr:#x}"
+            );
+        }
+        // Zero-width images are held to the same row extent, conservatively.
+        assert!(!surface_layout_ok(0x4000, 17, 0, 6, 20, 1));
+        // Counterexample: IOSurfaceBytesPerRow smaller than a row of pixels
+        // used to be accepted, so the last row ran past the allocation.
+        assert!(!surface_layout_ok(0x4000, 16 * 4, 8, 4, 16, 4));
+        // A wrapped surface may end at the image's edge.
+        assert!(surface_layout_ok(0x4000, 16 * 3 + 8, 2, 4, 16, 4));
     }
 
     #[test]

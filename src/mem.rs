@@ -867,17 +867,33 @@ impl Mem {
         String::from_iter(iter)
     }
 
-    /// Permanently mark a region of address space as being unusable to the
-    /// memory allocator.
-    pub fn reserve(&mut self, base: VAddr, size: GuestUSize) {
+    /// Permanently marks the pages covering a region at a fixed address as
+    /// unusable to the memory allocator, or reports that some are already in
+    /// use or that the region does not fit in the address space.
+    pub fn try_reserve(&mut self, base: VAddr, size: GuestUSize) -> bool {
         #[cfg(target_os = "emscripten")]
         let base = host_index(base) as VAddr;
         #[cfg(target_os = "emscripten")]
-        assert!(
-            base as u64 + size as u64 <= (WINDOW_SIZE as u64) - WINDOW_TOP_RESERVED as u64,
-            "Region {base:#x}+{size:#x} does not fit in the WebAssembly guest memory window"
-        );
-        self.vm_allocator.allocate(Some(base), size).unwrap();
+        let limit = (WINDOW_SIZE as u64) - WINDOW_TOP_RESERVED as u64;
+        #[cfg(not(target_os = "emscripten"))]
+        let limit = 1u64 << 32;
+        if size == 0 {
+            return true;
+        }
+        // Reserve whole pages covering every byte of the region; the
+        // allocator rounds the base down and the size up.
+        let page_base = base & !PAGE_SIZE_ALIGN_MASK;
+        let end = u64::from(base) + u64::from(size);
+        let rounded_end = end.next_multiple_of(u64::from(PAGE_SIZE));
+        if end > limit || rounded_end > 1u64 << 32 {
+            return false;
+        }
+        let Ok(covering_size) = GuestUSize::try_from(rounded_end - u64::from(page_base)) else {
+            return false;
+        };
+        self.vm_allocator
+            .allocate(Some(page_base), covering_size)
+            .is_ok()
     }
 
     /// Returns a mutable references to the vm allocator and either the

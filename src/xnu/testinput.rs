@@ -79,6 +79,18 @@ pub fn parse() -> Vec<(u64, Action)> {
     out
 }
 
+/// Scripted input is timed from boot. Keeps a script's relative steps intact
+/// when a restore begins after its first timestamp. `input` is in reverse
+/// time order, as from [parse].
+#[cfg_attr(not(target_os = "emscripten"), allow(dead_code))]
+pub fn shift_past_script<T>(input: &mut [(u64, T)], now: u64) {
+    if let Some(first) = input.last().map(|s| s.0).filter(|&t| t < now) {
+        for step in input {
+            step.0 += now - first;
+        }
+    }
+}
+
 impl Kernel {
     pub(super) fn run_test_input(&mut self) {
         let now = self.now_ns();
@@ -123,5 +135,54 @@ impl Kernel {
             }
         }
         std::fs::write(path, out).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic xorshift64 so failures reproduce from the case number.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 32) as u32
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn restored_scripts_keep_their_relative_timing() {
+        let mut rng = Rng(0x7e57_1290_75ee_d001);
+        for case in 0..5000 {
+            let mut times: Vec<u64> = (0..rng.below(8))
+                .map(|_| u64::from(rng.next()) * 4)
+                .collect();
+            times.sort_unstable();
+            times.reverse();
+            let now = match rng.below(3) {
+                0 => times.last().copied().unwrap_or(0),
+                _ => u64::from(rng.next()) * 4,
+            };
+            let mut script: Vec<(u64, usize)> = times.iter().copied().zip(0..).collect();
+            shift_past_script(&mut script, now);
+            let shifted: Vec<u64> = script.iter().map(|s| s.0).collect();
+            assert!(script.iter().map(|s| s.1).eq(0..times.len()), "case {case}");
+            match times.last() {
+                Some(&first) if first < now => {
+                    assert_eq!(*shifted.last().unwrap(), now, "case {case}");
+                    for (old, new) in times.iter().zip(&shifted) {
+                        assert_eq!(new - old, now - first, "case {case}");
+                    }
+                }
+                _ => assert_eq!(shifted, times, "case {case}"),
+            }
+        }
     }
 }

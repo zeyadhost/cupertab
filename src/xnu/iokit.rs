@@ -1673,6 +1673,90 @@ mod tests {
         }
     }
 
+    /// Per-pixel model of a solid quad: an opaque, axis-aligned rectangle
+    /// covering the pixels whose centres lie inside it and inside the scissor.
+    fn reference_solid_quad(mem: &mut Mem, dst: MbxSurface, w: &[u32]) {
+        if w[23] >> 24 != 0xff {
+            return;
+        }
+        let point = |i: usize| (f32::from_bits(w[i]), f32::from_bits(w[i + 1]));
+        let (a, b, c, d) = (point(15), point(17), point(19), point(21));
+        let corners = [(a.0, d.1), (d.0, a.1)];
+        if !(corners == [b, c] || corners == [c, b]) {
+            return;
+        }
+        if [a.0, a.1, d.0, d.1].iter().any(|v| !v.is_finite()) {
+            return;
+        }
+        let inside = |p: f32, lo: f32, hi: f32| p >= lo.min(hi) && p < lo.max(hi);
+        for y in 0..dst.3 {
+            for x in 0..dst.2 {
+                let scissored = (w[13] & 0xffff..w[13] >> 16).contains(&x)
+                    && (w[14] & 0xffff..w[14] >> 16).contains(&y);
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                if scissored && inside(px, a.0, d.0) && inside(py, a.1, d.1) {
+                    write_u32(mem, dst.0 + y * dst.1 + x * 4, w[23]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mbx_solid_quad_matches_reference() {
+        let mut rng = Rng(0x501d_0fad_e5ee_d001);
+        let mut mem = Mem::new();
+        for case in 0..1500 {
+            let mut at = ARENA;
+            let dst = surface(&mut rng, &mut mem, &mut at, 24);
+            // Quarter-pixel coordinates, some off-surface, keep the model's
+            // pixel-centre comparisons exact.
+            let coord = |rng: &mut Rng, max: u32| match rng.below(24) {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => -f32::INFINITY,
+                _ => (rng.below(4 * (max + 8)) as f32 - 16.0) / 4.0,
+            };
+            let (a, d) = (
+                (coord(&mut rng, dst.2), coord(&mut rng, dst.3)),
+                (coord(&mut rng, dst.2), coord(&mut rng, dst.3)),
+            );
+            let (mut b, mut c) = ((a.0, d.1), (d.0, a.1));
+            if rng.below(2) == 0 {
+                (b, c) = (c, b);
+            }
+            if rng.below(8) == 0 {
+                b.0 += 1.0;
+            }
+            let mut w = vec![0; 24];
+            w[0] = 7;
+            w[1] = 0x70;
+            let span = |rng: &mut Rng, max: u32| {
+                let lo = rng.below(max + 4);
+                lo | (lo + rng.below(max + 4)).min(0xffff) << 16
+            };
+            w[13] = span(&mut rng, dst.2);
+            w[14] = span(&mut rng, dst.3);
+            for (i, v) in [a.0, a.1, b.0, b.1, c.0, c.1, d.0, d.1]
+                .into_iter()
+                .enumerate()
+            {
+                w[15 + i] = v.to_bits();
+            }
+            let alpha = if rng.below(5) == 0 {
+                rng.below(255)
+            } else {
+                0xff
+            };
+            w[23] = alpha << 24 | rng.next() & 0xff_ffff;
+            same(
+                &mut mem,
+                (case, dst, &w[13..]),
+                |mem| reference_solid_quad(mem, dst, &w),
+                |mem| mbx_draw_solid_quad(mem, dst, &w),
+            );
+        }
+    }
+
     /// Fresh surfaces with random pixels, packed into the arena from `at`.
     fn surface(rng: &mut Rng, mem: &mut Mem, at: &mut u32, max: u32) -> MbxSurface {
         let (w, h) = (1 + rng.below(max), 1 + rng.below(max));

@@ -1292,3 +1292,160 @@ fn kevent(k: &mut Kernel, args: &[u32; 8]) -> Ret {
     k.current_thread().blocked = Some(super::Block::Sleep { deadline });
     Ret::Blocked
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic xorshift64 so failures reproduce from the case number.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 32) as u32
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            self.next() % n
+        }
+    }
+
+    const EV_DISABLE: u16 = 0x8;
+    const EV_ONESHOT: u16 = 0x10;
+    const EV_CLEAR: u16 = 0x20;
+    const EV_EOF: u16 = 0x8000;
+
+    fn proc_watch(ident: u32, fflags: u32, flags: u16) -> vfs::ProcEvent {
+        vfs::ProcEvent {
+            ident,
+            udata: ident ^ 0x5a5a,
+            fflags,
+            flags,
+            pending_fflags: 0,
+            data: 0,
+        }
+    }
+
+    #[test]
+    fn process_exit_ends_watches_without_note_reap() {
+        let mut rng = Rng(0x6b9e_0e5e_5eed_0001);
+        for case in 0..3000 {
+            let mut kq = vfs::Kqueue::default();
+            let watches = 1 + rng.below(6);
+            for ident in 0..watches {
+                let fflags = [vfs::NOTE_EXIT, vfs::NOTE_EXEC][rng.below(2) as usize]
+                    | [0, vfs::NOTE_EXIT, vfs::NOTE_REAP][rng.below(3) as usize];
+                let flags = EV_CLEAR | [0, EV_ONESHOT, EV_DISABLE][rng.below(3) as usize];
+                kq.proc_events.push(proc_watch(100 + ident, fflags, flags));
+            }
+            let exiting = 100 + rng.below(watches);
+            let status = rng.next();
+            kq.note_proc(exiting, vfs::NOTE_EXIT, status);
+            let mut delivered = Vec::new();
+            for _ in 0..2 * watches {
+                let mut out = Vec::new();
+                collect_proc_events(&mut kq, &mut out, 1 + rng.below(2));
+                delivered.extend(out);
+            }
+            for ident in (100..100 + watches).filter(|&ident| ident != exiting) {
+                let got = delivered.iter().filter(|e| e[0] == ident).count();
+                assert_eq!(got, 0, "case {case}: unrelated pid {ident} fired");
+                assert!(
+                    kq.proc_events.iter().any(|e| e.ident == ident),
+                    "case {case}: unrelated pid {ident} dropped"
+                );
+            }
+            let original = kq.proc_events.iter().find(|e| e.ident == exiting);
+            let got: Vec<_> = delivered.iter().filter(|e| e[0] == exiting).collect();
+            // A remaining watch is either unarmed for exit or survives it
+            // through NOTE_REAP; an ended one reported exactly one exit.
+            if let Some(w) = original {
+                let watched = w.fflags & vfs::NOTE_EXIT != 0;
+                if !watched || w.flags & EV_DISABLE != 0 {
+                    assert!(got.is_empty(), "case {case}");
+                    continue;
+                }
+                assert_ne!(
+                    w.fflags & vfs::NOTE_REAP,
+                    0,
+                    "case {case}: exit didn't end watch"
+                );
+                assert_eq!(got.len(), 1, "case {case}");
+                assert_eq!(got[0][2], vfs::NOTE_EXIT);
+                assert_eq!(got[0][3], status);
+                assert_eq!(w.pending_fflags, 0, "case {case}: EV_CLEAR not honoured");
+            } else {
+                assert_eq!(got.len(), 1, "case {case}: ended watch delivered {got:?}");
+                let flags = (got[0][1] >> 16) as u16;
+                assert_eq!(got[0][2], vfs::NOTE_EXIT);
+                assert_eq!(got[0][3], status);
+                assert!(
+                    flags & EV_EOF != 0 || flags & EV_ONESHOT != 0,
+                    "case {case}: flags {flags:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exit_without_note_reap_reports_eof() {
+        for reap in [false, true] {
+            let mut kq = vfs::Kqueue::default();
+            let fflags = vfs::NOTE_EXIT | if reap { vfs::NOTE_REAP } else { 0 };
+            kq.proc_events.push(proc_watch(7, fflags, EV_CLEAR));
+            kq.note_proc(7, vfs::NOTE_EXIT, 9);
+            let mut out = Vec::new();
+            collect_proc_events(&mut kq, &mut out, 4);
+            assert_eq!(out.len(), 1);
+            let flags = (out[0][1] >> 16) as u16;
+            assert_eq!(flags & EV_EOF != 0, !reap);
+            assert_eq!(kq.proc_events.is_empty(), !reap);
+        }
+    }
+
+    #[test]
+    fn short_event_lists_reach_every_pending_event() {
+        let mut rng = Rng(0x6b9e_0e5e_5eed_0002);
+        for case in 0..2000 {
+            let count = 1 + rng.below(8);
+            let nevents = 1 + rng.below(count);
+            let mut kq = vfs::Kqueue::default();
+            for ident in 0..count {
+                kq.user.push(vfs::UserEvent {
+                    ident,
+                    udata: 0,
+                    fflags: rng.next() & 0xff_ffff,
+                    flags: 0,
+                    triggered: true,
+                });
+                // Level-triggered process watches stay pending until deleted.
+                let mut watch = proc_watch(ident, vfs::NOTE_EXEC, 0);
+                watch.pending_fflags = vfs::NOTE_EXEC;
+                kq.proc_events.push(watch);
+            }
+            let (mut user_seen, mut proc_seen) = (vec![0; count as usize], vec![0; count as usize]);
+            for _ in 0..count.div_ceil(nevents) {
+                let mut out = Vec::new();
+                collect_user_events(&mut kq, &mut out, nevents);
+                assert_eq!(out.len(), nevents as usize, "case {case}");
+                out.iter().for_each(|e| user_seen[e[0] as usize] += 1);
+                let mut out = Vec::new();
+                collect_proc_events(&mut kq, &mut out, nevents);
+                assert_eq!(out.len(), nevents as usize, "case {case}");
+                out.iter().for_each(|e| proc_seen[e[0] as usize] += 1);
+            }
+            assert!(
+                user_seen.iter().all(|&n| n >= 1),
+                "case {case}: {user_seen:?}"
+            );
+            assert!(
+                proc_seen.iter().all(|&n| n >= 1),
+                "case {case}: {proc_seen:?}"
+            );
+            assert_eq!(kq.user.len(), count as usize);
+            assert_eq!(kq.proc_events.len(), count as usize);
+        }
+    }
+}

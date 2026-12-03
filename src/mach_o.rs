@@ -790,4 +790,95 @@ mod tests {
             Err("Mach-O segment file size exceeds its memory size")
         ));
     }
+
+    /// Deterministic xorshift64 so failures reproduce from the case number.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 32) as u32
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn segment_ranges_are_checked_for_arbitrary_extents() {
+        let mut rng = Rng(0x0dd5_eed5_1167_0001);
+        for case in 0..400 {
+            let len = 84 + rng.below(320) as usize;
+            let fileoff = rng.below(if case % 8 == 0 { u32::MAX } else { 420 });
+            let filesize = rng.below(420);
+            let vmsize = 1 + rng.below(420);
+            let mut bytes = macho_with_segment(fileoff, filesize, len);
+            bytes[56..60].copy_from_slice(&vmsize.to_le_bytes());
+            let result = MachO::load_from_bytes(&bytes, &mut Mem::new(), "test".into(), 0);
+            let end = u64::from(fileoff) + u64::from(filesize);
+            let want = if filesize == 0 {
+                None
+            } else if filesize > vmsize {
+                Some("Mach-O segment file size exceeds its memory size")
+            } else if end > len as u64 {
+                Some("Mach-O segment extends beyond the end of the file")
+            } else {
+                None
+            };
+            match (want, result) {
+                (Some(want), Err(got)) => assert_eq!(got, want, "case {case}"),
+                (Some(want), Ok(_)) => panic!("case {case}: loaded, expected {want:?}"),
+                (None, Err(got)) => assert!(
+                    !got.starts_with("Mach-O segment"),
+                    "case {case}: in-range segment rejected with {got:?}"
+                ),
+                (None, Ok(_)) => (),
+            }
+        }
+    }
+
+    fn fat_with_slice(inner: &[u8], offset: u32, size: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; offset as usize];
+        for (at, value) in [
+            (0, 0xcafebabe), // FAT_MAGIC, big-endian like the rest of the header
+            (4, 1),
+            (8, mach_object::CPU_TYPE_ARM as u32),
+            (12, mach_object::CPU_SUBTYPE_ARM_V6 as u32),
+            (16, offset),
+            (20, size),
+            (24, 2),
+        ] {
+            bytes[at..at + 4].copy_from_slice(&u32::to_be_bytes(value));
+        }
+        bytes.extend_from_slice(inner);
+        bytes
+    }
+
+    #[test]
+    fn fat_slices_past_the_file_end_are_skipped() {
+        let inner = macho_with_segment(84, 16, 100);
+        let offset = 64;
+        let mut rng = Rng(0x0dd5_eed5_1167_0002);
+        for case in 0..200 {
+            let size = match case % 4 {
+                0 => inner.len() as u32 + 1 + rng.below(4096),
+                1 => u32::MAX - rng.below(64),
+                _ => rng.below(inner.len() as u32 + 1),
+            };
+            let bytes = fat_with_slice(&inner, offset, size);
+            let result = MachO::load_from_bytes(&bytes, &mut Mem::new(), "test".into(), 0);
+            if offset as u64 + size as u64 > bytes.len() as u64 {
+                assert!(
+                    matches!(
+                        result,
+                        Err("No supported architecture in the fat binary"
+                            | "Could not parse Mach-O file")
+                    ),
+                    "case {case}: size {size:#x}"
+                );
+            }
+        }
+    }
 }

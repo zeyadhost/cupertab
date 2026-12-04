@@ -283,6 +283,8 @@ enter the root filesystem key for your own firmware. This browser remembers it a
       const failure = results.find((result) => result.status === 'rejected');
       if (failure) throw failure.reason;
       try { localStorage.removeItem(lastIpswStorage); } catch (e) {}
+      early.clear();
+      globalThis.touchHLERootfsBlob = null;
       statusEl.textContent = 'Saved data cleared. The next boot unpacks the IPSW again.';
       clearButton.hidden = true;
     } catch (e) {

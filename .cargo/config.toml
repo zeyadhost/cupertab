@@ -13,7 +13,7 @@ rustflags = [
     "-C", "link-arg=-sASYNCIFY_STACK_SIZE=1048576",
     "-C", "link-arg=-sALLOW_MEMORY_GROWTH",
     "-C", "link-arg=-sALLOW_TABLE_GROWTH",
-    "-C", "link-arg=-sINITIAL_MEMORY=1216MB",
+    "-C", "link-arg=-sINITIAL_MEMORY=128MB",
     "-C", "link-arg=-sMAXIMUM_MEMORY=4GB",
     "-C", "link-arg=-sSTACK_SIZE=8MB",
     "-C", "link-arg=-sFULL_ES2",

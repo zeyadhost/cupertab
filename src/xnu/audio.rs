@@ -296,10 +296,12 @@ impl SystemAudio {
                         data.len().try_into().unwrap(),
                         pcm.sample_rate as ALsizei,
                     );
+                    al_context.Sourcef(source, al::AL_GAIN, pcm.volume.unwrap_or(1.0));
                     al_context.SourceQueueBuffers(source, 1, &buffer);
                     if al_context.GetError() != 0 {
                         log!("xnu: OpenAL rejected queued application audio");
                         al_context.DeleteBuffers(1, &buffer);
+                        self.app_playing.push(playback);
                         return;
                     }
                 }

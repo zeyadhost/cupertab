@@ -235,6 +235,7 @@ struct SharedCache {
     min: usize,
     max: usize,
     populated: Vec<std::cell::Cell<bool>>,
+    all_populated: std::cell::Cell<bool>,
 }
 
 /// Clears a reused window, writing only to pages that aren't already zero so
@@ -455,6 +456,7 @@ impl Mem {
             min,
             max,
             populated: vec![std::cell::Cell::new(false); WINDOW_SIZE / PAGE_SIZE as usize],
+            all_populated: std::cell::Cell::new(false),
         });
     }
 
@@ -527,7 +529,10 @@ impl Mem {
     #[cfg(target_os = "emscripten")]
     fn populate_all_shared_cache(&mut self) {
         if let Some(cache) = &self.shared_cache {
-            self.ensure_shared_cache(cache.min, cache.max - cache.min);
+            if !cache.all_populated.get() {
+                self.ensure_shared_cache(cache.min, cache.max - cache.min);
+                cache.all_populated.set(true);
+            }
         }
     }
 

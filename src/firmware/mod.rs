@@ -69,6 +69,77 @@ impl ReadAt for FileReadAt {
     }
 }
 
+/// Cache-storage-backed root filesystem bytes on the web. Large Cache API
+/// blobs are file-backed in the browser, so reading slices through blob URLs
+/// avoids keeping the whole compressed image in renderer memory.
+#[cfg(target_os = "emscripten")]
+struct WebBlobReadAt {
+    len: u64,
+    /// Synchronous blob reads have high per-request cost, while firmware
+    /// access is mostly local. Keep a small readahead window; unlike the
+    /// whole-image MEMFS copy, this costs at most one megabyte.
+    cache: RefCell<Option<(u64, Vec<u8>)>>,
+}
+
+#[cfg(target_os = "emscripten")]
+impl WebBlobReadAt {
+    const WINDOW: u64 = 1 << 20;
+
+    fn read_blob(start: u64, buf: &mut [u8]) -> io::Result<usize> {
+        extern "C" {
+            fn touchhle_rootfs_blob_read(offset: u32, len: u32, dest: *mut u8) -> i32;
+        }
+        if buf.len() > u32::MAX as usize || start > u32::MAX as u64 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let result =
+            unsafe { touchhle_rootfs_blob_read(start as u32, buf.len() as u32, buf.as_mut_ptr()) };
+        if result < 0 {
+            Err(io::ErrorKind::NotFound.into())
+        } else {
+            Ok(result as usize)
+        }
+    }
+}
+
+#[cfg(target_os = "emscripten")]
+impl ReadAt for WebBlobReadAt {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        if offset >= self.len {
+            return Ok(0);
+        }
+        let len = buf.len().min((self.len - offset) as usize);
+        let mut done = 0;
+        while done < len {
+            let pos = offset + done as u64;
+            let mut cache = self.cache.borrow_mut();
+            let hit = cache
+                .as_ref()
+                .is_some_and(|(start, data)| pos >= *start && pos < start + data.len() as u64);
+            if !hit {
+                let start = pos / Self::WINDOW * Self::WINDOW;
+                let size = (self.len - start).min(Self::WINDOW) as usize;
+                let mut data = vec![0; size];
+                let n = Self::read_blob(start, &mut data)?;
+                data.truncate(n);
+                if data.is_empty() {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                *cache = Some((start, data));
+            }
+            let (start, data) = cache.as_ref().unwrap();
+            if pos < *start || pos >= start + data.len() as u64 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let at = (pos - start) as usize;
+            let n = (data.len() - at).min(len - done);
+            buf[done..done + n].copy_from_slice(&data[at..at + n]);
+            done += n;
+        }
+        Ok(len)
+    }
+}
+
 fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
     if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Key must be an even number of hex digits".to_string());
@@ -139,6 +210,12 @@ pub fn read_ipsw_info(ipsw_path: &Path) -> Result<IpswInfo, String> {
     })
 }
 
+enum RootfsImage {
+    Path(PathBuf),
+    #[cfg(target_os = "emscripten")]
+    Blob(u64),
+}
+
 /// The iPhone OS root filesystem of an IPSW.
 pub struct Firmware {
     pub info: IpswInfo,
@@ -158,16 +235,29 @@ impl Firmware {
             info.build,
             info.rootfs_name
         );
-        let (image_path, extracted) = Self::extract_rootfs(ipsw_path, cache_dir, &info)?;
+        let (image, extracted) = Self::extract_rootfs(ipsw_path, cache_dir, &info)?;
         if !extracted {
             log!("Using cached root filesystem image");
         }
-        let file = std::fs::File::open(&image_path).map_err(|e| e.to_string())?;
-        let len = file.metadata().map_err(|e| e.to_string())?.len();
-        let file = FileReadAt(RefCell::new(file));
+        let (image, len): (Box<dyn ReadAt>, u64) = match image {
+            RootfsImage::Path(path) => {
+                let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+                let len = file.metadata().map_err(|e| e.to_string())?.len();
+                (Box::new(FileReadAt(RefCell::new(file))), len)
+            }
+            #[cfg(target_os = "emscripten")]
+            RootfsImage::Blob(len) => (
+                Box::new(WebBlobReadAt {
+                    len,
+                    cache: RefCell::new(None),
+                }),
+                len,
+            ),
+        };
 
         let mut magic = [0u8; 8];
-        file.read_exact_at(&mut magic, 0)
+        image
+            .read_exact_at(&mut magic, 0)
             .map_err(|e| e.to_string())?;
         let encrypted = &magic == b"encrcdsa";
         let (image, len): (Box<dyn ReadAt>, u64) = if encrypted {
@@ -177,11 +267,11 @@ impl Firmware {
                  (72 hex digits) with --rootfs-key=KEY, or in the key field of the web page.",
                 info.product_type, info.build
             ))?;
-            let image = crypt::EncryptedImage::new(file, &parse_hex(key)?)?;
+            let image = crypt::EncryptedImage::new(image, &parse_hex(key)?)?;
             let len = image.len();
             (Box::new(image), len)
         } else {
-            (Box::new(file), len)
+            (image, len)
         };
         let udif = udif::UdifImage::new(image, len).map_err(|e| {
             if encrypted {
@@ -220,7 +310,7 @@ impl Firmware {
         ipsw_path: &Path,
         cache_dir: &Path,
         info: &IpswInfo,
-    ) -> Result<(PathBuf, bool), String> {
+    ) -> Result<(RootfsImage, bool), String> {
         let file = std::fs::File::open(ipsw_path).map_err(|e| e.to_string())?;
         let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
         let mut entry = zip
@@ -237,8 +327,18 @@ impl Firmware {
         } else {
             out_path
         };
+        #[cfg(target_os = "emscripten")]
+        if cache_dir == Path::new(WEB_ROOTFS_CACHE) {
+            extern "C" {
+                fn touchhle_rootfs_blob_size() -> u32;
+            }
+            let size = unsafe { touchhle_rootfs_blob_size() } as u64;
+            if size == entry.size() {
+                return Ok((RootfsImage::Blob(size), false));
+            }
+        }
         if std::fs::metadata(&out_path).is_ok_and(|m| m.len() == entry.size()) {
-            return Ok((out_path, false));
+            return Ok((RootfsImage::Path(out_path), false));
         }
         log!("Extracting root filesystem image to {}", out_path.display());
         std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
@@ -261,7 +361,7 @@ impl Firmware {
         }
         drop(out);
         std::fs::rename(&tmp_path, &out_path).map_err(|e| e.to_string())?;
-        Ok((out_path, true))
+        Ok((RootfsImage::Path(out_path), true))
     }
 }
 

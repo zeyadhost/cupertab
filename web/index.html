@@ -660,6 +660,20 @@ enter the root filesystem key for your own firmware. This browser remembers it a
   const readSaved = (key, id) => () => caches.open('touchHLE-web-rootfs-v1')
     .then((cache) => cache.match(key))
     .then((saved) => saved?.headers.get(rootfsDigestHeader) === id ? saved.arrayBuffer() : null);
+  function canReadBlobSync(blob) {
+    const url = URL.createObjectURL(blob.slice(0, 1));
+    try {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', url, false);
+      xhr.overrideMimeType('text/plain; charset=x-user-defined');
+      xhr.send();
+      return (xhr.status === 200 || xhr.status === 0) && xhr.responseText.length === 1;
+    } catch (e) {
+      return false;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
   async function restoreRootfsCache(digesting) {
     try {
       const [cache, digest] = await Promise.all([caches.open('touchHLE-web-rootfs-v1'), digesting]);
@@ -678,8 +692,19 @@ enter the root filesystem key for your own firmware. This browser remembers it a
         savedDataPartition = buffer;
         return sha256(buffer);
       };
+      const restoreRootfsBlob = async () => {
+        const saved = await cache.match(rootfsKey);
+        if (!saved || saved.headers.get(rootfsDigestHeader) !== digest) {
+          globalThis.touchHLERootfsBlob = null;
+          return false;
+        }
+        const blob = await saved.blob();
+        if (!canReadBlobSync(blob)) return restore(rootfsKey, rootfsPath, digest);
+        globalThis.touchHLERootfsBlob = blob;
+        return true;
+      };
       const [rootfs, , data] = await Promise.all([
-        restore(rootfsKey, rootfsPath, digest),
+        restoreRootfsBlob(),
         restore(sharedCacheKey, sharedCachePath, digest + ' ' + build),
         restoreData()
       ]);
@@ -846,6 +871,7 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     const snapshotting = booting && snapshotMode && !installInput.files.length;
     const digesting = booting && ipswDigest(file);
     const key = enteredKey();
+    if (booting) globalThis.touchHLERootfsBlob = null;
     const restoring = booting && restoreRootfsCache(digesting);
     const reading = snapshotting && snapshotMode === 'restore' && digesting.then((digest) => Promise.race([
       take(['snapshot', digest, key].join(' '), readSnapshot(digest, key)),

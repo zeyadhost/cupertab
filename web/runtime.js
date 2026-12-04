@@ -32,6 +32,33 @@ addToLibrary({
     }
     return new Promise((resolve) => setTimeout(resolve, 0));
   },
+  touchhle_rootfs_blob_size: () => globalThis.touchHLERootfsBlob?.size || 0,
+  touchhle_rootfs_blob_read: (offset, len, dest) => {
+    const blob = globalThis.touchHLERootfsBlob;
+    if (!blob || offset >= blob.size) return -1;
+    len = Math.min(len, blob.size - offset);
+    const url = URL.createObjectURL(blob.slice(offset, offset + len));
+    let text;
+    try {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', url, false);
+      // Documents cannot synchronously receive ArrayBuffers. The legacy
+      // binary charset preserves each byte in the low eight bits of one
+      // UTF-16 code unit; writing to a Uint8Array truncates back to it.
+      xhr.overrideMimeType('text/plain; charset=x-user-defined');
+      xhr.send();
+      if (xhr.status !== 200 && xhr.status !== 0) return -1;
+      text = xhr.responseText;
+    } catch (e) {
+      return -1;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    if (text.length !== len) return -1;
+    const out = HEAPU8.subarray(dest >>> 0, (dest >>> 0) + len);
+    for (let i = 0; i < len; i++) out[i] = text.charCodeAt(i);
+    return len;
+  },
   touchhle_end_fast_start: () => {
     Module['touchHLEFastStart'] = false;
   },

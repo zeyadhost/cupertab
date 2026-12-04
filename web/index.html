@@ -660,6 +660,9 @@ enter the root filesystem key for your own firmware. This browser remembers it a
   const readSaved = (key, id) => () => caches.open('touchHLE-web-rootfs-v1')
     .then((cache) => cache.match(key))
     .then((saved) => saved?.headers.get(rootfsDigestHeader) === id ? saved.arrayBuffer() : null);
+  const readSavedBlob = (key, id) => () => caches.open('touchHLE-web-rootfs-v1')
+    .then((cache) => cache.match(key))
+    .then((saved) => saved?.headers.get(rootfsDigestHeader) === id ? saved.blob() : null);
   function canReadBlobSync(blob) {
     const url = URL.createObjectURL(new Blob([new Uint8Array(1), blob.slice(0, 1)]));
     try {
@@ -693,12 +696,11 @@ enter the root filesystem key for your own firmware. This browser remembers it a
         return sha256(buffer);
       };
       const restoreRootfsBlob = async () => {
-        const saved = await cache.match(rootfsKey);
-        if (!saved || saved.headers.get(rootfsDigestHeader) !== digest) {
+        const blob = await take(rootfsKey.href + ' ' + digest, readSavedBlob(rootfsKey, digest));
+        if (!blob) {
           globalThis.touchHLERootfsBlob = null;
           return false;
         }
-        const blob = await saved.blob();
         if (!canReadBlobSync(blob)) return restore(rootfsKey, rootfsPath, digest);
         globalThis.touchHLERootfsBlob = blob;
         return true;
@@ -811,7 +813,8 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     const last = localStorage.getItem(lastIpswStorage);
     if (last) {
       for (const [key, id] of [[rootfsKey, last], [sharedCacheKey, last + ' ' + build], [dataKey, last]]) {
-        prefetch(key.href + ' ' + id, readSaved(key, id));
+        const read = key === rootfsKey ? readSavedBlob : readSaved;
+        prefetch(key.href + ' ' + id, read(key, id));
       }
       if (snapshotMode === 'restore') prefetch(['snapshot', last, enteredKey()].join(' '), readSnapshot(last, enteredKey()));
     }

@@ -283,6 +283,8 @@ enter the root filesystem key for your own firmware. This browser remembers it a
       const failure = results.find((result) => result.status === 'rejected');
       if (failure) throw failure.reason;
       try { localStorage.removeItem(lastIpswStorage); } catch (e) {}
+      early.clear();
+      globalThis.touchHLERootfsBlob = null;
       statusEl.textContent = 'Saved data cleared. The next boot unpacks the IPSW again.';
       clearButton.hidden = true;
     } catch (e) {
@@ -660,6 +662,23 @@ enter the root filesystem key for your own firmware. This browser remembers it a
   const readSaved = (key, id) => () => caches.open('touchHLE-web-rootfs-v1')
     .then((cache) => cache.match(key))
     .then((saved) => saved?.headers.get(rootfsDigestHeader) === id ? saved.arrayBuffer() : null);
+  const readSavedBlob = (key, id) => () => caches.open('touchHLE-web-rootfs-v1')
+    .then((cache) => cache.match(key))
+    .then((saved) => saved?.headers.get(rootfsDigestHeader) === id ? saved.blob() : null);
+  function canReadBlobSync(blob) {
+    const url = URL.createObjectURL(new Blob([new Uint8Array(1), blob.slice(0, 1)]));
+    try {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', url, false);
+      xhr.overrideMimeType('text/plain; charset=x-user-defined');
+      xhr.send();
+      return (xhr.status === 200 || xhr.status === 0) && xhr.responseText.length === 2;
+    } catch (e) {
+      return false;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
   async function restoreRootfsCache(digesting) {
     try {
       const [cache, digest] = await Promise.all([caches.open('touchHLE-web-rootfs-v1'), digesting]);
@@ -678,8 +697,18 @@ enter the root filesystem key for your own firmware. This browser remembers it a
         savedDataPartition = buffer;
         return sha256(buffer);
       };
+      const restoreRootfsBlob = async () => {
+        const blob = await take(rootfsKey.href + ' ' + digest, readSavedBlob(rootfsKey, digest));
+        if (!blob) {
+          globalThis.touchHLERootfsBlob = null;
+          return false;
+        }
+        if (!canReadBlobSync(blob)) return restore(rootfsKey, rootfsPath, digest);
+        globalThis.touchHLERootfsBlob = blob;
+        return true;
+      };
       const [rootfs, , data] = await Promise.all([
-        restore(rootfsKey, rootfsPath, digest),
+        restoreRootfsBlob(),
         restore(sharedCacheKey, sharedCachePath, digest + ' ' + build),
         restoreData()
       ]);
@@ -786,7 +815,8 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     const last = localStorage.getItem(lastIpswStorage);
     if (last) {
       for (const [key, id] of [[rootfsKey, last], [sharedCacheKey, last + ' ' + build], [dataKey, last]]) {
-        prefetch(key.href + ' ' + id, readSaved(key, id));
+        const read = key === rootfsKey ? readSavedBlob : readSaved;
+        prefetch(key.href + ' ' + id, read(key, id));
       }
       if (snapshotMode === 'restore') prefetch(['snapshot', last, enteredKey()].join(' '), readSnapshot(last, enteredKey()));
     }
@@ -846,6 +876,7 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     const snapshotting = booting && snapshotMode && !installInput.files.length;
     const digesting = booting && ipswDigest(file);
     const key = enteredKey();
+    if (booting) globalThis.touchHLERootfsBlob = null;
     const restoring = booting && restoreRootfsCache(digesting);
     const reading = snapshotting && snapshotMode === 'restore' && digesting.then((digest) => Promise.race([
       take(['snapshot', digest, key].join(' '), readSnapshot(digest, key)),

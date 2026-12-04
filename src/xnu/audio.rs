@@ -73,6 +73,13 @@ struct LoadedSound {
     buffer: ALuint,
 }
 
+struct AppPlayback {
+    pid: u32,
+    queue: u32,
+    source: ALuint,
+    buffers: Vec<ALuint>,
+}
+
 #[derive(Clone, Copy)]
 struct AppPcm {
     sample_rate: u32,
@@ -108,7 +115,7 @@ pub struct SystemAudio {
     silent: bool,
     app_queues: HashMap<(u32, u32), AppQueue>,
     app_buffers: HashMap<(u32, u32), (u32, u32, u32)>,
-    app_playing: Vec<(u32, ALuint, ALuint)>,
+    app_playing: Vec<AppPlayback>,
     next_app_queue: u32,
     next_app_buffer: u32,
 }
@@ -235,7 +242,7 @@ impl SystemAudio {
         }
     }
 
-    fn play_app_pcm(&mut self, pid: u32, pcm: AppPcm, data: Vec<u8>) {
+    fn play_app_pcm(&mut self, pid: u32, queue: u32, pcm: AppPcm, data: Vec<u8>) {
         if pcm.format != 0x6c70636d {
             log!(
                 "xnu: unsupported application audio format {:#x}",
@@ -260,10 +267,58 @@ impl SystemAudio {
                 return;
             }
         };
+        let existing = self
+            .app_playing
+            .iter()
+            .position(|playback| playback.pid == pid && playback.queue == queue)
+            .map(|index| self.app_playing.remove(index));
         let Some((manager, context)) = self.ensure_context() else {
+            if let Some(playback) = existing {
+                self.app_playing.push(playback);
+            }
             return;
         };
         let al_context = context.make_current(manager);
+        if let Some(mut playback) = existing {
+            let source = playback.source;
+            let mut state = 0;
+            unsafe {
+                al_context.GetSourcei(source, al::AL_SOURCE_STATE, &mut state);
+            }
+            if state == al::AL_PLAYING as ALint || state == al::AL_PAUSED as ALint {
+                let mut buffer = 0;
+                unsafe {
+                    al_context.GenBuffers(1, &mut buffer);
+                    al_context.BufferData(
+                        buffer,
+                        format,
+                        data.as_ptr() as *const ALvoid,
+                        data.len().try_into().unwrap(),
+                        pcm.sample_rate as ALsizei,
+                    );
+                    al_context.SourceQueueBuffers(source, 1, &buffer);
+                    if al_context.GetError() != 0 {
+                        log!("xnu: OpenAL rejected queued application audio");
+                        al_context.DeleteBuffers(1, &buffer);
+                        return;
+                    }
+                }
+                playback.buffers.push(buffer);
+                self.app_playing.push(playback);
+                log!(
+                    "xnu: queued application audio: {} bytes at {} Hz",
+                    data.len(),
+                    pcm.sample_rate
+                );
+                return;
+            }
+            unsafe {
+                al_context.DeleteSources(1, &playback.source);
+                for buffer in playback.buffers {
+                    al_context.DeleteBuffers(1, &buffer);
+                }
+            }
+        }
         let (mut source, mut buffer) = (0, 0);
         unsafe {
             al_context.GenSources(1, &mut source);
@@ -275,8 +330,8 @@ impl SystemAudio {
                 data.len().try_into().unwrap(),
                 pcm.sample_rate as ALsizei,
             );
-            al_context.Sourcei(source, al::AL_BUFFER, buffer as ALint);
             al_context.Sourcef(source, al::AL_GAIN, pcm.volume.unwrap_or(1.0));
+            al_context.SourceQueueBuffers(source, 1, &buffer);
             if al_context.GetError() != 0 {
                 log!("xnu: OpenAL rejected application audio");
                 al_context.DeleteSources(1, &source);
@@ -285,12 +340,39 @@ impl SystemAudio {
             }
             al_context.SourcePlay(source);
         }
-        self.app_playing.push((pid, source, buffer));
+        self.app_playing.push(AppPlayback {
+            pid,
+            queue,
+            source,
+            buffers: vec![buffer],
+        });
         log!(
             "xnu: playing application audio: {} bytes at {} Hz",
             data.len(),
             pcm.sample_rate
         );
+    }
+
+    fn stop_app_playback(&mut self, pid: u32, queue: u32) {
+        let Some(index) = self
+            .app_playing
+            .iter()
+            .position(|playback| playback.pid == pid && playback.queue == queue)
+        else {
+            return;
+        };
+        let playback = self.app_playing.remove(index);
+        let Some((manager, context)) = self.ensure_context() else {
+            return;
+        };
+        let al_context = context.make_current(manager);
+        unsafe {
+            al_context.SourceStop(playback.source);
+            al_context.DeleteSources(1, &playback.source);
+            for buffer in playback.buffers {
+                al_context.DeleteBuffers(1, &buffer);
+            }
+        }
     }
 
     pub fn retire_process(&mut self, pid: u32) {
@@ -310,22 +392,13 @@ impl SystemAudio {
         let playing: Vec<_> = self
             .app_playing
             .iter()
-            .copied()
-            .filter(|&(playing_pid, _, _)| playing_pid == pid)
+            .map(|playback| playback.queue)
+            .zip(self.app_playing.iter().map(|playback| playback.pid))
+            .filter(|&(_, playing_pid)| playing_pid == pid)
+            .map(|(queue, _)| queue)
             .collect();
-        self.app_playing
-            .retain(|&(playing_pid, _, _)| playing_pid != pid);
-        if !playing.is_empty() {
-            if let Some((manager, context)) = self.ensure_context() {
-                let al_context = context.make_current(manager);
-                unsafe {
-                    for (_, source, buffer) in playing {
-                        al_context.SourceStop(source);
-                        al_context.DeleteSources(1, &source);
-                        al_context.DeleteBuffers(1, &buffer);
-                    }
-                }
-            }
+        for queue in playing {
+            self.stop_app_playback(pid, queue);
         }
     }
 
@@ -597,6 +670,7 @@ impl Kernel {
                         self.audio.app_buffers.remove(&key);
                         self.vm.unmap(address, capacity);
                     }
+                    self.audio.stop_app_playback(self.pid, queue);
                 }
                 Some(reply(msg, &[0], &[]))
             }
@@ -641,6 +715,7 @@ impl Kernel {
                     if let Some(state) = self.audio.app_queues.get_mut(&(self.pid, queue)) {
                         state.running = false;
                     }
+                    self.audio.stop_app_playback(self.pid, queue);
                 }
                 Some(reply(msg, &[0], &[]))
             }
@@ -769,7 +844,7 @@ impl Kernel {
                         bits: state.bits,
                         volume: state.volume,
                     };
-                    self.audio.play_app_pcm(self.pid, pcm, bytes);
+                    self.audio.play_app_pcm(self.pid, queue, pcm, bytes);
                 }
             }
         }
@@ -795,6 +870,6 @@ impl Kernel {
             bits: state.bits,
             volume: state.volume,
         };
-        self.audio.play_app_pcm(self.pid, pcm, data);
+        self.audio.play_app_pcm(self.pid, queue, pcm, data);
     }
 }

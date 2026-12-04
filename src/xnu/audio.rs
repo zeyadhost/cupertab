@@ -613,7 +613,8 @@ impl Kernel {
             9820 => {
                 if let Some(queue) = scalar(0) {
                     if let Some(state) = self.audio.app_queues.get_mut(&(self.pid, queue)) {
-                        // Parameter values are IEEE floats in little-endian order.
+                        // Parameter values are IEEE floats in
+                        // little-endian order.
                         log!(
                             "xnu: application audio queue {queue} parameter {:#x} = {:#x}",
                             scalar(1).unwrap_or(0),

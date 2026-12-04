@@ -227,6 +227,17 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(target_os = "emscripten")]
+struct SharedCache {
+    data: std::rc::Rc<Vec<u8>>,
+    /// Host-window start, byte size, and shared-cache file offset.
+    mappings: Vec<(usize, usize, usize)>,
+    min: usize,
+    max: usize,
+    populated: Vec<std::cell::Cell<bool>>,
+    all_populated: std::cell::Cell<bool>,
+}
+
 /// Clears a reused window, writing only to pages that aren't already zero so
 /// untouched pages stay uncommitted.
 #[cfg(target_os = "emscripten")]
@@ -296,6 +307,9 @@ pub struct Mem {
     /// Right now only one game, Spore Origin, is setting this value to `false`
     /// via a game-specific hack. See [crate::Environment] for more info.
     pub(super) zero_memory_on_free: bool,
+
+    #[cfg(target_os = "emscripten")]
+    shared_cache: Option<SharedCache>,
 }
 
 impl Drop for Mem {
@@ -360,6 +374,8 @@ impl Mem {
             vm_allocator,
             heap_allocator: None,
             zero_memory_on_free: true,
+            #[cfg(target_os = "emscripten")]
+            shared_cache: None,
         }
     }
 
@@ -414,6 +430,8 @@ impl Mem {
     /// guest memory.
     #[cfg_attr(not(feature = "dynarmic"), allow(dead_code))]
     pub unsafe fn direct_memory_access_ptr(&mut self) -> *mut std::ffi::c_void {
+        #[cfg(target_os = "emscripten")]
+        self.populate_all_shared_cache();
         self.bytes.cast()
     }
 
@@ -425,12 +443,141 @@ impl Mem {
     }
 
     #[cfg(target_os = "emscripten")]
+    pub(crate) fn set_shared_cache(
+        &mut self,
+        data: std::rc::Rc<Vec<u8>>,
+        mappings: Vec<(usize, usize, usize)>,
+    ) {
+        let min = mappings.iter().map(|m| m.0).min().unwrap_or(0);
+        let max = mappings.iter().map(|m| m.0 + m.1).max().unwrap_or(0);
+        self.shared_cache = Some(SharedCache {
+            data,
+            mappings,
+            min,
+            max,
+            populated: vec![std::cell::Cell::new(false); WINDOW_SIZE / PAGE_SIZE as usize],
+            all_populated: std::cell::Cell::new(false),
+        });
+    }
+
+    /// Materialize pristine shared-cache pages intersecting a host-window
+    /// range. Writes use the same path first, making those pages copy-on-write.
+    #[cfg(target_os = "emscripten")]
+    #[inline(always)]
+    fn ensure_shared_cache(&self, start: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let Some(cache) = &self.shared_cache else {
+            return;
+        };
+        if start >= cache.max {
+            return;
+        }
+        if start >= cache.min {
+            let first = start / PAGE_SIZE as usize;
+            let page_offset = start - first * PAGE_SIZE as usize;
+            if len <= PAGE_SIZE as usize - page_offset && cache.populated[first].get() {
+                return;
+            }
+        }
+        let end = start.saturating_add(len).min(WINDOW_SIZE);
+        if end <= cache.min || start >= end {
+            return;
+        }
+        let first = start / PAGE_SIZE as usize;
+        let last = (end - 1) / PAGE_SIZE as usize;
+        self.populate_shared_cache_pages(cache, first, last);
+    }
+
+    #[cfg(target_os = "emscripten")]
+    #[cold]
+    fn populate_shared_cache_pages(&self, cache: &SharedCache, first: usize, last: usize) {
+        for page in first..=last {
+            if cache.populated[page].get() {
+                continue;
+            }
+            let page_start = page * PAGE_SIZE as usize;
+            let page_end = page_start + PAGE_SIZE as usize;
+            for &(map_start, size, file_off) in &cache.mappings {
+                let map_end = map_start + size;
+                let copy_start = page_start.max(map_start);
+                let copy_end = page_end.min(map_end);
+                if copy_start >= copy_end {
+                    continue;
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        cache.data.as_ptr().add(file_off + copy_start - map_start),
+                        self.bytes.cast::<u8>().add(copy_start),
+                        copy_end - copy_start,
+                    );
+                }
+            }
+            cache.populated[page].set(true);
+        }
+    }
+
+    #[cfg(target_os = "emscripten")]
+    fn ensure_shared_cache_for(&self, addr: VAddr, len: GuestUSize) {
+        self.ensure_shared_cache(host_index(addr), len as usize);
+    }
+
+    /// JIT and native direct memory access bypass the accessors, so they need
+    /// the conservative fully-materialized cache. The default interpreter
+    /// keeps the lazy-memory win.
+    #[cfg(target_os = "emscripten")]
+    fn populate_all_shared_cache(&mut self) {
+        if let Some(cache) = &self.shared_cache {
+            if !cache.all_populated.get() {
+                self.ensure_shared_cache(cache.min, cache.max - cache.min);
+                cache.all_populated.set(true);
+            }
+        }
+    }
+
+    #[cfg(target_os = "emscripten")]
+    pub(crate) fn shared_cache_page_is_unpopulated(&self, page: usize) -> bool {
+        self.shared_cache.as_ref().is_some_and(|c| {
+            let at = page * PAGE_SIZE as usize;
+            at < c.max && at + PAGE_SIZE as usize > c.min && !c.populated[page].get()
+        })
+    }
+
+    /// Snapshot restore writes whole dirty pages directly. Mark them so lazy
+    /// population can't later overwrite them with pristine bytes.
+    #[cfg(target_os = "emscripten")]
+    pub(crate) fn mark_shared_cache_pages(&mut self, start: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let Some(cache) = &self.shared_cache else {
+            return;
+        };
+        let end = start + len;
+        if start >= cache.max || end <= cache.min {
+            return;
+        }
+        for page in start / PAGE_SIZE as usize..=(end - 1) / PAGE_SIZE as usize {
+            cache.populated[page].set(true);
+        }
+    }
+
+    #[cfg(target_os = "emscripten")]
     pub(crate) const CPU_WINDOW_MASK: u32 = (WINDOW_SIZE - 1) as u32;
+
+    /// Raw window access for snapshot serialization. Unlike `cpu_window`,
+    /// this deliberately does not materialize lazy shared-cache pages.
+    #[cfg(target_os = "emscripten")]
+    pub(crate) fn raw_window(&self) -> *mut u8 {
+        self.bytes.cast()
+    }
 
     /// Borrow the same guest window used by cpu_read/cpu_write for one
     /// translated block. No other access to it may run in the meantime.
     #[cfg(target_os = "emscripten")]
     pub(crate) fn cpu_window(&mut self) -> *mut u8 {
+        self.populate_all_shared_cache();
         self.bytes.cast()
     }
 
@@ -450,6 +597,8 @@ impl Mem {
             return None;
         }
         let addr = host_index(addr);
+        #[cfg(target_os = "emscripten")]
+        self.ensure_shared_cache(addr, N);
         self.bytes()
             .get(addr..addr.checked_add(N)?)
             .map(|s| s.try_into().unwrap())
@@ -466,6 +615,8 @@ impl Mem {
         let Some(end) = addr.checked_add(N) else {
             return false;
         };
+        #[cfg(target_os = "emscripten")]
+        self.ensure_shared_cache(addr, N);
         match self.bytes_mut().get_mut(addr..end) {
             Some(s) => {
                 s.copy_from_slice(&value);
@@ -487,7 +638,13 @@ impl Mem {
         let last = addr.checked_add(len.checked_sub(1)?)?;
         let start = host_index(addr);
         let end = host_index(last) + 1;
-        (end.checked_sub(start)? == len as usize).then_some(start..end)
+        if end.checked_sub(start)? == len as usize {
+            #[cfg(target_os = "emscripten")]
+            self.ensure_shared_cache(start, len as usize);
+            Some(start..end)
+        } else {
+            None
+        }
     }
     /// Borrow `len` guest bytes for the CPU interpreter, or [None] where
     /// a byte-by-byte [Self::cpu_read] of the range would fail at all.
@@ -511,6 +668,8 @@ impl Mem {
         if addr.to_bits() < self.null_segment_size {
             return None;
         }
+        #[cfg(target_os = "emscripten")]
+        self.ensure_shared_cache_for(addr.to_bits(), count);
         self.bytes()
             .get(host_index(addr.to_bits())..)?
             .get(..count as usize)
@@ -525,6 +684,8 @@ impl Mem {
         if addr.to_bits() < self.null_segment_size {
             return None;
         }
+        #[cfg(target_os = "emscripten")]
+        self.ensure_shared_cache_for(addr.to_bits(), count);
         self.bytes_mut()
             .get_mut(host_index(addr.to_bits())..)?
             .get_mut(..count as usize)
@@ -541,6 +702,8 @@ impl Mem {
         if ptr.to_bits() < self.null_segment_size {
             Self::null_check_fail(ptr.to_bits(), count)
         }
+        #[cfg(target_os = "emscripten")]
+        self.ensure_shared_cache_for(ptr.to_bits(), count);
         &self.bytes()[host_index(ptr.to_bits())..][..count as usize]
     }
     /// Get a slice for reading `count` bytes without a null-page check.
@@ -553,6 +716,8 @@ impl Mem {
         ptr: Ptr<u8, MUT>,
         count: GuestUSize,
     ) -> &[u8] {
+        #[cfg(target_os = "emscripten")]
+        self.ensure_shared_cache_for(ptr.to_bits(), count);
         &self.bytes()[host_index(ptr.to_bits())..][..count as usize]
     }
     /// Get a slice for reading or writing `count` bytes. This is the basic
@@ -566,6 +731,8 @@ impl Mem {
         if ptr.to_bits() < self.null_segment_size {
             Self::null_check_fail(ptr.to_bits(), count)
         }
+        #[cfg(target_os = "emscripten")]
+        self.ensure_shared_cache_for(ptr.to_bits(), count);
         &mut self.bytes_mut()[host_index(ptr.to_bits())..][..count as usize]
     }
 
@@ -674,6 +841,11 @@ impl Mem {
         let src = host_index(src.to_bits());
         let dest = host_index(dest.to_bits());
         let size = size as usize;
+        #[cfg(target_os = "emscripten")]
+        {
+            self.ensure_shared_cache(src, size);
+            self.ensure_shared_cache(dest, size);
+        }
         self.bytes_mut()
             .copy_within(src..src.checked_add(size).unwrap(), dest)
     }

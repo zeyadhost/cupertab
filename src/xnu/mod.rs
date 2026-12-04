@@ -125,7 +125,7 @@ pub struct Kernel {
     pub vm: VmMap,
     pub fw: Firmware,
     /// Pristine firmware bytes, copied into each process's private mappings.
-    shared_cache: Vec<u8>,
+    shared_cache: std::rc::Rc<Vec<u8>>,
     pub vfs: vfs::Vfs,
     pub ipc: mach::Ipc,
     pub audio: audio::SystemAudio,
@@ -190,7 +190,7 @@ impl Kernel {
             }
         }
         let vfs = vfs::Vfs::new(overlay_dir);
-        let shared_cache = Self::read_shared_cache(&fw)?;
+        let shared_cache = std::rc::Rc::new(Self::read_shared_cache(&fw)?);
         let (mem, vm, cpu) = Self::load_image(&fw, &vfs, &shared_cache, exe_path, &argv, env)?;
 
         let mut ipc = mach::Ipc::new();
@@ -250,7 +250,7 @@ impl Kernel {
     fn load_image(
         fw: &Firmware,
         vfs: &vfs::Vfs,
-        shared_cache: &[u8],
+        shared_cache: &std::rc::Rc<Vec<u8>>,
         exe_path: &str,
         argv: &[String],
         env: Vec<String>,
@@ -298,7 +298,7 @@ impl Kernel {
         let sp = loader::build_stack(&mut mem, STACK_TOP, main.mach_header, argv, &envp, &apple);
 
         let mut cpu = Cpu::new(Some(&mut mem));
-        cpu.set_shared_cache(shared_cache);
+        cpu.set_shared_cache(shared_cache.as_slice());
         cpu.regs_mut()[Cpu::SP] = sp;
         let entry = dyld.entry;
         cpu.regs_mut()[Cpu::PC] = entry & !1;
@@ -345,13 +345,19 @@ impl Kernel {
         fw.volume.read_all(node).map_err(|e| format!("{path}: {e}"))
     }
 
-    fn map_shared_cache(mem: &mut Mem, vm: &mut VmMap, cache: &[u8]) -> Result<(), String> {
+    fn map_shared_cache(
+        mem: &mut Mem,
+        vm: &mut VmMap,
+        cache: &std::rc::Rc<Vec<u8>>,
+    ) -> Result<(), String> {
         if !cache.starts_with(b"dyld_v1") {
             return Err("Bad dyld shared cache".to_string());
         }
         let le = |o: usize| u32::from_le_bytes(cache[o..o + 4].try_into().unwrap());
         let le64 = |o: usize| u64::from_le_bytes(cache[o..o + 8].try_into().unwrap());
         let (off, count) = (le(16) as usize, le(20) as usize);
+        #[cfg(target_os = "emscripten")]
+        let mut lazy = Vec::new();
         for i in 0..count {
             let m = off + i * 32;
             let (addr, size, file_off, init_prot) = (
@@ -366,14 +372,20 @@ impl Kernel {
                 Prot::from_bits(init_prot),
                 "shared cache".into(),
             )?;
-            write_bytes(
-                mem,
-                addr,
-                cache
-                    .get(file_off..file_off + size as usize)
-                    .ok_or("Truncated shared cache")?,
-            );
+            let bytes = cache
+                .get(file_off..file_off + size as usize)
+                .ok_or("Truncated shared cache")?;
+            #[cfg(target_os = "emscripten")]
+            lazy.push((
+                (addr & Mem::CPU_WINDOW_MASK) as usize,
+                bytes.len(),
+                file_off,
+            ));
+            #[cfg(not(target_os = "emscripten"))]
+            write_bytes(mem, addr, bytes);
         }
+        #[cfg(target_os = "emscripten")]
+        mem.set_shared_cache(cache.clone(), lazy);
         Ok(())
     }
 
@@ -1347,14 +1359,14 @@ mod tests {
 
         let mut mem = Mem::new();
         let mut vm = VmMap::new(0x1000, 0x2f00_0000);
-        Kernel::map_shared_cache(&mut mem, &mut vm, &cache).unwrap();
+        Kernel::map_shared_cache(&mut mem, &mut vm, &std::rc::Rc::new(cache.clone())).unwrap();
         assert_eq!(read_bytes(&mem, addr, 4), b"data");
 
         write_bytes(&mut mem, addr, b"edit");
         drop(mem);
         let mut mem = Mem::new();
         let mut vm = VmMap::new(0x1000, 0x2f00_0000);
-        Kernel::map_shared_cache(&mut mem, &mut vm, &cache).unwrap();
+        Kernel::map_shared_cache(&mut mem, &mut vm, &std::rc::Rc::new(cache.clone())).unwrap();
         assert_eq!(read_bytes(&mem, addr, 4), b"data");
     }
 }

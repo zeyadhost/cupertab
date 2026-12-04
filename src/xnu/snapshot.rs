@@ -558,7 +558,7 @@ fn base_page<'a>(
 /// Stores the pages that differ from a fresh process's, as runs.
 fn put_mem(w: &mut W, cache: &[u8], mem: &mut Mem) -> [usize; 3] {
     let maps = cache_maps(cache);
-    let window = unsafe { std::slice::from_raw_parts(mem.cpu_window(), WINDOW) };
+    let window = unsafe { std::slice::from_raw_parts(mem.raw_window(), WINDOW) };
     let mut buf = [0; PAGE];
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let (mut nonzero, mut pristine) = (0, 0);
@@ -569,7 +569,7 @@ fn put_mem(w: &mut W, cache: &[u8], mem: &mut Mem) -> [usize; 3] {
         if cur != ZERO {
             nonzero += 1;
         }
-        if cur == base {
+        if cur == base || mem.shared_cache_page_is_unpopulated(page) {
             pristine += (base != ZERO) as usize;
             continue;
         }
@@ -589,11 +589,11 @@ fn put_mem(w: &mut W, cache: &[u8], mem: &mut Mem) -> [usize; 3] {
     [nonzero, pristine, stored]
 }
 
-fn get_mem(r: &mut R, cache: &[u8]) -> Mem {
+fn get_mem(r: &mut R, cache: &std::rc::Rc<Vec<u8>>) -> Mem {
     let mut mem = Mem::new();
     let _ = Kernel::map_shared_cache(&mut mem, &mut VmMap::new(0, 0), cache);
     let null = u32::get(r);
-    let window = unsafe { std::slice::from_raw_parts_mut(mem.cpu_window(), WINDOW) };
+    let window = unsafe { std::slice::from_raw_parts_mut(mem.raw_window(), WINDOW) };
     for _ in 0..u32::get(r) {
         let (start, n) = <(u32, u32)>::get(r);
         let (at, len) = (start as usize * PAGE, n as usize * PAGE);
@@ -603,6 +603,7 @@ fn get_mem(r: &mut R, cache: &[u8]) -> Mem {
             break;
         }
         window[at..at + len].copy_from_slice(bytes);
+        mem.mark_shared_cache_pages(at, len);
     }
     if null != 0 {
         mem.set_null_segment_size(null);
@@ -761,7 +762,7 @@ fn restore(fw: Firmware, overlay: &Path, b: &[u8]) -> Result<Kernel, Box<Firmwar
         return Err(Box::new(fw));
     };
     let t = Instant::now();
-    let shared_cache = match Kernel::read_shared_cache(&fw) {
+    let shared_cache_vec = match Kernel::read_shared_cache(&fw) {
         Ok(c) => c,
         Err(e) => {
             log!("snapshot: {e}");
@@ -772,6 +773,7 @@ fn restore(fw: Firmware, overlay: &Path, b: &[u8]) -> Result<Kernel, Box<Firmwar
         "snapshot: read the shared cache in {} ms",
         t.elapsed().as_millis()
     );
+    let shared_cache = std::rc::Rc::new(shared_cache_vec);
     let mut vfs = Vfs::new(overlay);
     let mut r = R {
         b,
@@ -790,7 +792,7 @@ fn restore(fw: Firmware, overlay: &Path, b: &[u8]) -> Result<Kernel, Box<Firmwar
             <(u32, [u32; 4], (VmMap, HashMap<u32, OpenFile>, String))>::get(&mut r);
         let mem = get_mem(&mut r, &shared_cache);
         let mut cpu = Cpu::new(None);
-        cpu.set_shared_cache(&shared_cache);
+        cpu.set_shared_cache(shared_cache.as_slice());
         procs.push((
             pid,
             Parked {

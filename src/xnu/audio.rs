@@ -588,7 +588,9 @@ impl Kernel {
                         .audio
                         .app_buffers
                         .iter()
-                        .filter(|(&(_, _), &(buffer_queue, _, _))| buffer_queue == queue)
+                        .filter(|(&(buffer_pid, _), &(buffer_queue, _, _))| {
+                            buffer_pid == self.pid && buffer_queue == queue
+                        })
                         .map(|(&key, &(_, address, capacity))| (key, address, capacity))
                         .collect();
                     for (key, address, capacity) in buffers {
@@ -661,7 +663,7 @@ impl Kernel {
     }
 
     fn new_app_audio_queue(&mut self, msg: &[u8], body: usize) -> Option<Vec<u8>> {
-        if msg.len() < body + 52 {
+        if msg.len() < body + 56 {
             return Some(reply(msg, &[MIG_BAD_ID], &[]));
         }
         if self.audio.next_app_queue == 0 {

@@ -57,6 +57,7 @@ pub enum KObject {
     },
     SystemSound,
     MessageUi,
+    AudioQueueServer,
 }
 
 #[derive(Debug, Default)]
@@ -131,6 +132,9 @@ impl Ipc {
         let mediaserverd = ipc.new_kernel_port(KObject::MediaServer { system_sound_port });
         ipc.services
             .insert("com.apple.mediaserverd".to_string(), mediaserverd);
+        let audio_queue = ipc.new_kernel_port(KObject::AudioQueueServer);
+        ipc.services
+            .insert("com.apple.audio.AudioQueueServer".to_string(), audio_queue);
         ipc
     }
     pub fn new_port(&mut self) -> u32 {
@@ -324,6 +328,9 @@ impl Kernel {
         }
         if obj == KObject::SystemSound {
             return self.system_sound_msg(msg);
+        }
+        if obj == KObject::AudioQueueServer {
+            return self.audio_queue_server_msg(msg);
         }
         if obj == KObject::MessageUi {
             if id != 79001 {

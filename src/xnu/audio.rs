@@ -5,13 +5,13 @@
  */
 //! Host playback for the firmware's System Sound server.
 
-use super::mach::{le, reply, MIG_BAD_ID};
-use super::Kernel;
+use super::mach::{le, reply, KERN_INVALID_ARGUMENT, KERN_NO_SPACE, MIG_BAD_ID};
+use super::{read_bytes, Kernel};
 use crate::audio::openal as al;
 use crate::audio::openal::al_types::*;
 use crate::audio::openal::{OpenALContext, OpenALManager};
 use crate::audio::{AudioFile, AudioFormat};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 const PLAY: u32 = 24000;
 const SET_ACTION_DATA: u32 = 24002;
@@ -73,6 +73,26 @@ struct LoadedSound {
     buffer: ALuint,
 }
 
+#[derive(Clone, Copy)]
+struct AppPcm {
+    sample_rate: u32,
+    format: u32,
+    channels: u32,
+    bits: u32,
+    volume: Option<f32>,
+}
+
+#[derive(Default)]
+struct AppQueue {
+    sample_rate: f64,
+    channels: u32,
+    bits: u32,
+    format: u32,
+    volume: Option<f32>,
+    buffers: VecDeque<Vec<u8>>,
+    running: bool,
+}
+
 /// Process IDs are part of the key because each guest process has its own
 /// AudioToolbox system-sound ID namespace.
 type SoundKey = (u32, u32);
@@ -86,6 +106,11 @@ pub struct SystemAudio {
     context: Option<OpenALContext>,
     broken: bool,
     silent: bool,
+    app_queues: HashMap<(u32, u32), AppQueue>,
+    app_buffers: HashMap<(u32, u32), (u32, u32, u32)>,
+    app_playing: Vec<(u32, ALuint, ALuint)>,
+    next_app_queue: u32,
+    next_app_buffer: u32,
 }
 
 impl SystemAudio {
@@ -188,6 +213,86 @@ impl SystemAudio {
         log!("xnu: playing system sound {key:?}");
     }
 
+    fn ensure_context(&mut self) -> Option<(&mut OpenALManager, &mut OpenALContext)> {
+        if self.manager.is_none() && !self.broken {
+            match OpenALManager::new().and_then(|mut manager| {
+                let context = OpenALContext::new(&mut manager)?;
+                Ok((manager, context))
+            }) {
+                Ok((manager, context)) => {
+                    self.manager = Some(manager);
+                    self.context = Some(context);
+                }
+                Err(e) => {
+                    log!("xnu: application audio playback unavailable: {e}");
+                    self.broken = true;
+                }
+            }
+        }
+        match (self.manager.as_mut(), self.context.as_mut()) {
+            (Some(manager), Some(context)) => Some((manager, context)),
+            _ => None,
+        }
+    }
+
+    fn play_app_pcm(&mut self, pid: u32, pcm: AppPcm, data: Vec<u8>) {
+        if pcm.format != 0x6c70636d {
+            log!(
+                "xnu: unsupported application audio format {:#x}",
+                pcm.format
+            );
+            return;
+        }
+        if data.is_empty() {
+            return;
+        }
+        let format = match (pcm.channels, pcm.bits) {
+            (1, 8) => al::AL_FORMAT_MONO8,
+            (1, 16) => al::AL_FORMAT_MONO16,
+            (2, 8) => al::AL_FORMAT_STEREO8,
+            (2, 16) => al::AL_FORMAT_STEREO16,
+            _ => {
+                log!(
+                    "xnu: unsupported application PCM format: {} channels, {} bits",
+                    pcm.channels,
+                    pcm.bits
+                );
+                return;
+            }
+        };
+        let Some((manager, context)) = self.ensure_context() else {
+            return;
+        };
+        let al_context = context.make_current(manager);
+        let (mut source, mut buffer) = (0, 0);
+        unsafe {
+            al_context.GenSources(1, &mut source);
+            al_context.GenBuffers(1, &mut buffer);
+            al_context.BufferData(
+                buffer,
+                format,
+                data.as_ptr() as *const ALvoid,
+                data.len().try_into().unwrap(),
+                pcm.sample_rate as ALsizei,
+            );
+            al_context.Sourcei(source, al::AL_BUFFER, buffer as ALint);
+            al_context.Sourcef(source, al::AL_GAIN, pcm.volume.unwrap_or(1.0));
+            if al_context.GetError() != 0 {
+                log!("xnu: OpenAL rejected application audio");
+                al_context.DeleteSources(1, &source);
+                al_context.DeleteBuffers(1, &buffer);
+                return;
+            }
+            al_context.SourcePlay(source);
+        }
+        self.app_playing.push((pid, source, buffer));
+        log!(
+            "xnu: playing application audio: {} bytes at {} Hz",
+            data.len(),
+            pcm.sample_rate
+        );
+    }
+
     pub fn retire_process(&mut self, pid: u32) {
         let keys: Vec<_> = self
             .sounds
@@ -197,6 +302,30 @@ impl SystemAudio {
             .collect();
         for key in keys {
             self.unload(key);
+        }
+        self.app_queues
+            .retain(|&(queue_pid, _), _| queue_pid != pid);
+        self.app_buffers
+            .retain(|&(buffer_pid, _), _| buffer_pid != pid);
+        let playing: Vec<_> = self
+            .app_playing
+            .iter()
+            .copied()
+            .filter(|&(playing_pid, _, _)| playing_pid == pid)
+            .collect();
+        self.app_playing
+            .retain(|&(playing_pid, _, _)| playing_pid != pid);
+        if !playing.is_empty() {
+            if let Some((manager, context)) = self.ensure_context() {
+                let al_context = context.make_current(manager);
+                unsafe {
+                    for (_, source, buffer) in playing {
+                        al_context.SourceStop(source);
+                        al_context.DeleteSources(1, &source);
+                        al_context.DeleteBuffers(1, &buffer);
+                    }
+                }
+            }
         }
     }
 
@@ -430,5 +559,239 @@ mod tests {
                 let _ = parse_scalar(&msg, index);
             }
         }
+    }
+}
+
+impl Kernel {
+    pub(super) fn audio_queue_server_msg(&mut self, msg: &[u8]) -> Option<Vec<u8>> {
+        if msg.len() < 24 {
+            return None;
+        }
+        let id = le(msg, 20);
+        let Some(body) = body_offset(msg) else {
+            return Some(reply(msg, &[MIG_BAD_ID], &[]));
+        };
+        let scalar = |i: usize| {
+            let pos = body + 8 + 4 * i;
+            (msg.len() >= pos + 4).then(|| le(msg, pos))
+        };
+        match id {
+            // QueryServer returns the server's process ID. Cupertab has no
+            // mediaserverd process, but firmware clients only use this as an
+            // identity/liveness value.
+            9800 => Some(reply(msg, &[0, 1], &[])),
+            9801 => self.new_app_audio_queue(msg, body),
+            9802 => {
+                if let Some(queue) = scalar(0) {
+                    self.audio.app_queues.remove(&(self.pid, queue));
+                    let buffers: Vec<_> = self
+                        .audio
+                        .app_buffers
+                        .iter()
+                        .filter(|(&(_, _), &(buffer_queue, _, _))| buffer_queue == queue)
+                        .map(|(&key, &(_, address, capacity))| (key, address, capacity))
+                        .collect();
+                    for (key, address, capacity) in buffers {
+                        self.audio.app_buffers.remove(&key);
+                        self.vm.unmap(address, capacity);
+                    }
+                }
+                Some(reply(msg, &[0], &[]))
+            }
+            9804 => self.allocate_app_audio_buffer(msg, scalar),
+            9805 => {
+                if let Some(token) = scalar(1) {
+                    if let Some((_, address, capacity)) =
+                        self.audio.app_buffers.remove(&(self.pid, token))
+                    {
+                        self.vm.unmap(address, capacity);
+                    }
+                }
+                Some(reply(msg, &[0], &[]))
+            }
+            9806 => self.enqueue_app_audio_buffer(msg, scalar),
+            9820 => {
+                if let Some(queue) = scalar(0) {
+                    if let Some(state) = self.audio.app_queues.get_mut(&(self.pid, queue)) {
+                        // Parameter values are IEEE floats in little-endian order.
+                        log!(
+                            "xnu: application audio queue {queue} parameter {:#x} = {:#x}",
+                            scalar(1).unwrap_or(0),
+                            scalar(2).unwrap_or(0)
+                        );
+                        if scalar(1) == Some(1) {
+                            state.volume = scalar(2).map(f32::from_bits);
+                        }
+                    }
+                }
+                Some(reply(msg, &[0], &[]))
+            }
+            9807 => {
+                if let Some(queue) = scalar(0) {
+                    self.start_app_audio_queue(queue);
+                }
+                Some(reply(msg, &[0], &[]))
+            }
+            9808 => Some(reply(msg, &[0], &[])),
+            9809 | 9811 => {
+                if let Some(queue) = scalar(0) {
+                    if let Some(state) = self.audio.app_queues.get_mut(&(self.pid, queue)) {
+                        state.running = false;
+                    }
+                }
+                Some(reply(msg, &[0], &[]))
+            }
+            9812 | 9813 => {
+                if let Some(queue) = scalar(0) {
+                    if let Some(state) = self.audio.app_queues.get_mut(&(self.pid, queue)) {
+                        state.buffers.clear();
+                    }
+                }
+                Some(reply(msg, &[0], &[]))
+            }
+            _ => {
+                log!(
+                    "xnu: unhandled AudioQueueServer request {id} ({} bytes)",
+                    msg.len()
+                );
+                Some(reply(msg, &[MIG_BAD_ID], &[]))
+            }
+        }
+    }
+
+    fn new_app_audio_queue(&mut self, msg: &[u8], body: usize) -> Option<Vec<u8>> {
+        if msg.len() < body + 52 {
+            return Some(reply(msg, &[MIG_BAD_ID], &[]));
+        }
+        if self.audio.next_app_queue == 0 {
+            self.audio.next_app_queue = 1;
+        }
+        let id = self.audio.next_app_queue;
+        self.audio.next_app_queue += 1;
+        // body is the NDR header; queue creation arguments begin after it.
+        let asbd = body + 20;
+        let sample_rate = f64::from_le_bytes(msg[asbd..asbd + 8].try_into().unwrap());
+        let format = le(msg, asbd + 8);
+        let channels = le(msg, asbd + 28);
+        let bits = le(msg, asbd + 32);
+        self.audio.app_queues.insert(
+            (self.pid, id),
+            AppQueue {
+                sample_rate,
+                format,
+                channels,
+                bits,
+                ..Default::default()
+            },
+        );
+        log!(
+            "xnu: created application audio queue {id}: format {format:#x}, {channels} channels, {bits} bits, {sample_rate} Hz"
+        );
+        Some(reply(msg, &[0, id], &[]))
+    }
+
+    fn allocate_app_audio_buffer(
+        &mut self,
+        msg: &[u8],
+        scalar: impl Fn(usize) -> Option<u32>,
+    ) -> Option<Vec<u8>> {
+        let (Some(queue), Some(capacity)) = (scalar(0), scalar(2)) else {
+            return Some(reply(msg, &[MIG_BAD_ID], &[]));
+        };
+        if !self.audio.app_queues.contains_key(&(self.pid, queue)) || capacity == 0 {
+            return Some(reply(msg, &[MIG_BAD_ID], &[]));
+        }
+        let Some(address) = self.vm_allocate(0, capacity, 0, 1, "AudioQueue buffer") else {
+            return Some(reply(msg, &[KERN_NO_SPACE], &[]));
+        };
+        if self.audio.next_app_buffer == 0 {
+            self.audio.next_app_buffer = 1;
+        }
+        let token = queue.wrapping_shl(16) | (self.audio.next_app_buffer & 0xffff);
+        self.audio.next_app_buffer = self.audio.next_app_buffer.wrapping_add(1).max(1);
+        self.audio
+            .app_buffers
+            .insert((self.pid, token), (queue, address, capacity));
+        log!(
+            "xnu: allocated application audio buffer {token} on queue {queue}: {capacity} bytes at {address:#x}"
+        );
+        Some(reply(msg, &[0, token, address, capacity], &[]))
+    }
+
+    fn enqueue_app_audio_buffer(
+        &mut self,
+        msg: &[u8],
+        scalar: impl Fn(usize) -> Option<u32>,
+    ) -> Option<Vec<u8>> {
+        let Some(queue) = scalar(0) else {
+            return Some(reply(msg, &[MIG_BAD_ID], &[]));
+        };
+        let Some(state) = self.audio.app_queues.get_mut(&(self.pid, queue)) else {
+            return Some(reply(msg, &[MIG_BAD_ID], &[]));
+        };
+        let Some(token) = scalar(1) else {
+            return Some(reply(msg, &[KERN_INVALID_ARGUMENT], &[]));
+        };
+        let Some(&(buffer_queue, expected_address, capacity)) =
+            self.audio.app_buffers.get(&(self.pid, token))
+        else {
+            return Some(reply(msg, &[KERN_INVALID_ARGUMENT], &[]));
+        };
+        if buffer_queue != queue {
+            return Some(reply(msg, &[KERN_INVALID_ARGUMENT], &[]));
+        }
+        // OOL audio data is the first complex descriptor: address at 28,
+        // byte count at 32. Firmware clients pass the memory allocated by
+        // AllocateBuffer back here after writing samples into it.
+        let (address, size) = if msg.len() >= 36 {
+            (le(msg, 28), le(msg, 32))
+        } else {
+            (0, 0)
+        };
+        if size == 0 {
+            return Some(reply(msg, &[0], &[]));
+        }
+        if address != expected_address || size > capacity {
+            return Some(reply(msg, &[KERN_INVALID_ARGUMENT], &[]));
+        }
+        let data = read_bytes(&self.mem, address, size);
+        if !data.is_empty() {
+            state.buffers.push_back(data);
+            if state.running {
+                if let Some(bytes) = state.buffers.pop_front() {
+                    let pcm = AppPcm {
+                        sample_rate: state.sample_rate as u32,
+                        format: state.format,
+                        channels: state.channels,
+                        bits: state.bits,
+                        volume: state.volume,
+                    };
+                    self.audio.play_app_pcm(self.pid, pcm, bytes);
+                }
+            }
+        }
+        Some(reply(msg, &[0], &[]))
+    }
+
+    fn start_app_audio_queue(&mut self, queue: u32) {
+        let Some(state) = self.audio.app_queues.get_mut(&(self.pid, queue)) else {
+            return;
+        };
+        state.running = true;
+        if state.buffers.is_empty() {
+            return;
+        }
+        let mut data = Vec::new();
+        while let Some(bytes) = state.buffers.pop_front() {
+            data.extend_from_slice(&bytes);
+        }
+        let pcm = AppPcm {
+            sample_rate: state.sample_rate as u32,
+            format: state.format,
+            channels: state.channels,
+            bits: state.bits,
+            volume: state.volume,
+        };
+        self.audio.play_app_pcm(self.pid, pcm, data);
     }
 }

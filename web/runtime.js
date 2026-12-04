@@ -37,7 +37,10 @@ addToLibrary({
     const blob = globalThis.touchHLERootfsBlob;
     if (!blob || offset >= blob.size) return -1;
     len = Math.min(len, blob.size - offset);
-    const url = URL.createObjectURL(blob.slice(offset, offset + len));
+    // Prefix one non-BOM byte so Chromium cannot strip or reinterpret a
+    // byte-order mark at the start of the requested slice.
+    const prefixed = new Blob([new Uint8Array(1), blob.slice(offset, offset + len)]);
+    const url = URL.createObjectURL(prefixed);
     let text;
     try {
       const xhr = new XMLHttpRequest();
@@ -54,9 +57,9 @@ addToLibrary({
     } finally {
       URL.revokeObjectURL(url);
     }
-    if (text.length !== len) return -1;
+    if (text.length !== len + 1) return -1;
     const out = HEAPU8.subarray(dest >>> 0, (dest >>> 0) + len);
-    for (let i = 0; i < len; i++) out[i] = text.charCodeAt(i);
+    for (let i = 0; i < len; i++) out[i] = text.charCodeAt(i + 1);
     return len;
   },
   touchhle_end_fast_start: () => {

@@ -661,13 +661,13 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     .then((cache) => cache.match(key))
     .then((saved) => saved?.headers.get(rootfsDigestHeader) === id ? saved.arrayBuffer() : null);
   function canReadBlobSync(blob) {
-    const url = URL.createObjectURL(blob.slice(0, 1));
+    const url = URL.createObjectURL(new Blob([new Uint8Array(1), blob.slice(0, 1)]));
     try {
       const xhr = new XMLHttpRequest();
       xhr.open('GET', url, false);
       xhr.overrideMimeType('text/plain; charset=x-user-defined');
       xhr.send();
-      return (xhr.status === 200 || xhr.status === 0) && xhr.responseText.length === 1;
+      return (xhr.status === 200 || xhr.status === 0) && xhr.responseText.length === 2;
     } catch (e) {
       return false;
     } finally {

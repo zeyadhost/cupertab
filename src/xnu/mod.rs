@@ -139,6 +139,7 @@ pub struct Kernel {
     /// Whether the LCD showed a surface at the last frame, for the web page.
     display_on: bool,
     last_tick: std::time::Instant,
+    last_install_scan: std::time::Instant,
     /// The latest `now_ns()`, so a stall noticed late never rewinds the clock.
     last_now: std::cell::Cell<u64>,
     pub exit_status: Option<i32>,
@@ -228,6 +229,7 @@ impl Kernel {
             stalled: std::time::Duration::ZERO,
             display_on: false,
             last_tick: std::time::Instant::now(),
+            last_install_scan: std::time::Instant::now() - std::time::Duration::from_millis(500),
             last_now: std::cell::Cell::new(0),
             exit_status: None,
             bsdthread_start: 0,
@@ -1045,6 +1047,44 @@ impl Kernel {
         }
     }
 
+    /// Installs IPAs the host page has dropped into `/touchHLE_install`.
+    /// JavaScript writes there synchronously, so the scan is a polling hook
+    /// rather than a filesystem notification.
+    fn install_pending_ipas(&mut self) {
+        if self.last_install_scan.elapsed() < std::time::Duration::from_millis(500) {
+            return;
+        }
+        self.last_install_scan = std::time::Instant::now();
+        let dir = std::path::Path::new("/touchHLE_install");
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file()
+                || !path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ipa") || e.eq_ignore_ascii_case("zip"))
+            {
+                continue;
+            }
+            let installed = match installd::install_ipa(self, &path) {
+                Ok(app) => {
+                    log!("xnu: installed {app}");
+                    true
+                }
+                Err(e) => {
+                    log!("xnu: couldn't install {}: {e}", path.display());
+                    false
+                }
+            };
+            let _ = std::fs::remove_file(&path);
+            if installed {
+                notifyd::post(self, "com.apple.mobile.application_installed");
+            }
+        }
+    }
+
     pub fn run(&mut self) -> Result<i32, String> {
         let mut ticks_left: u64;
         loop {
@@ -1066,6 +1106,7 @@ impl Kernel {
             if !self.test_input.is_empty() {
                 self.run_test_input();
             }
+            self.install_pending_ipas();
             self.pump_app_audio();
             if let Some(status) = self.exit_status {
                 return Ok(status);
@@ -1320,6 +1361,9 @@ pub fn boot_firmware(
             Err(e) => {
                 log!("xnu: couldn't install {}: {e}", ipa.display());
             }
+        }
+        if ipa.starts_with("/touchHLE_install") {
+            let _ = std::fs::remove_file(ipa);
         }
     }
     if !headless {

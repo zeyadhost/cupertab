@@ -857,6 +857,7 @@ fn restore(fw: Firmware, overlay: &Path, b: &[u8]) -> Result<Kernel, Box<Firmwar
         stalled: Duration::ZERO,
         display_on: false,
         last_tick: Instant::now(),
+        last_install_scan: Instant::now() - Duration::from_millis(500),
         last_now: Cell::new(now),
         exit_status: None,
         bsdthread_start: p.bsdthread_start,

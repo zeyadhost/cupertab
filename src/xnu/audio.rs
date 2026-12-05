@@ -998,7 +998,8 @@ impl Kernel {
             }
         }
         // Successful enqueue replies echo a seven-word XAudioTimeStamp.
-        // PCM clients use zero timestamps when no explicit start time was given.
+        // PCM clients use zero timestamps when no explicit start time was
+        // given.
         Some(reply(msg, &[0, 0, 0, 0, 0, 0, 0, 0], &[]))
     }
 

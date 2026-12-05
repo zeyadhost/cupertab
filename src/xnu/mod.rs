@@ -1066,6 +1066,7 @@ impl Kernel {
             if !self.test_input.is_empty() {
                 self.run_test_input();
             }
+            self.pump_app_audio();
             if let Some(status) = self.exit_status {
                 return Ok(status);
             }

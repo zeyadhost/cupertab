@@ -1047,6 +1047,32 @@ impl Kernel {
         }
     }
 
+    /// iOS 4 SpringBoard answers installation notifications by enqueueing
+    /// SBApplicationDataLookupOperation. That path depends on libdispatch's
+    /// pthread workqueues, which this kernel does not yet implement. Redirect
+    /// the callback to loadApplicationsAndIcons:reveal:popIn: with nil/false
+    /// arguments; that method performs the same lookup synchronously and then
+    /// reloads the icon model. These addresses are for the iOS 4.2.1 armv6
+    /// SpringBoard shipped with the supported firmware.
+    fn patch_springboard_live_install(&mut self) {
+        const CALLBACK: u32 = 0xb1f80;
+        // movs r2, #0; movs r3, #0; ldr r1, [pc]; bx r1;
+        // .word loadApplicationsAndIcons:reveal:popIn: | thumb
+        const TRAMPOLINE: [u8; 12] = [
+            0x00, 0x22, 0x00, 0x23, 0x00, 0x49, 0x08, 0x47, 0x01, 0x4f, 0x0b, 0x00,
+        ];
+        const ORIGINAL: [u8; 8] = [0xb0, 0xb5, 0x02, 0xaf, 0x1a, 0x49, 0x04, 0x1c];
+        if let Some(mem) = self.mem_for(1) {
+            // Never patch an unknown SpringBoard build: twelve bytes in the
+            // middle of a method would corrupt it if these addresses moved.
+            if read_bytes(mem, CALLBACK, ORIGINAL.len() as u32) == ORIGINAL
+                || read_bytes(mem, CALLBACK, TRAMPOLINE.len() as u32) == TRAMPOLINE
+            {
+                write_bytes(mem, CALLBACK, &TRAMPOLINE);
+            }
+        }
+    }
+
     /// Installs IPAs the host page has dropped into `/touchHLE_install`.
     /// JavaScript writes there synchronously, so the scan is a polling hook
     /// rather than a filesystem notification.
@@ -1080,6 +1106,7 @@ impl Kernel {
             };
             let _ = std::fs::remove_file(&path);
             if installed {
+                self.patch_springboard_live_install();
                 notifyd::post(self, "com.apple.mobile.application_installed");
             }
         }

@@ -133,6 +133,29 @@ fn name(k: &Kernel, msg: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
 }
 
+pub(super) fn post(k: &mut Kernel, name: &str) {
+    bump(k, name);
+    let mut sends = Vec::new();
+    for r in k.ipc.notifyd.tokens.values_mut().filter(|r| r.name == name) {
+        match &mut r.delivery {
+            Delivery::Check { changed } => *changed = true,
+            &mut Delivery::MachPort { port, client_token } => sends.push((port, client_token)),
+        }
+    }
+    for (port, client_token) in sends {
+        if let Some(p) = k.ipc.ports.get_mut(&port) {
+            let mut m = Vec::with_capacity(24);
+            // Receiver-view header for an empty send with a copied send right:
+            // no remote right, local send right, and the registration token
+            // as msgh_id, matching notifyd's mach_msg_empty_send_t.
+            for w in [0x1100, 24, 0, port, 0, client_token] {
+                m.extend(u32::to_le_bytes(w));
+            }
+            p.queue.push_back((m, 1, Vec::new()));
+        }
+    }
+}
+
 pub fn msg(k: &mut Kernel, msg: &[u8]) -> Option<Vec<u8>> {
     let id = le(msg, 20);
     let descs = if le(msg, 0) & 0x80000000 != 0 && msg.len() >= 28 {
@@ -154,34 +177,14 @@ pub fn msg(k: &mut Kernel, msg: &[u8]) -> Option<Vec<u8>> {
     }
     let routine = id.wrapping_sub(SUBSYSTEM);
     if routine == 0 {
-        bump(k, &name);
+        post(k, &name);
     } else if routine == 2 {
         shm(k);
     }
     let n = &mut k.ipc.notifyd;
     let words: &[u32] = &match routine {
         // _notify_server_post(name, &status)
-        0 => {
-            let mut sends = Vec::new();
-            for r in n.tokens.values_mut().filter(|r| r.name == name) {
-                match &mut r.delivery {
-                    Delivery::Check { changed } => *changed = true,
-                    &mut Delivery::MachPort { port, client_token } => {
-                        sends.push((port, client_token))
-                    }
-                }
-            }
-            for (port, client_token) in sends {
-                if let Some(p) = k.ipc.ports.get_mut(&port) {
-                    let mut m = Vec::with_capacity(24);
-                    for w in [0x12, 24, port, 0, 0, client_token] {
-                        m.extend(u32::to_le_bytes(w));
-                    }
-                    p.queue.push_back((m, 1, Vec::new()));
-                }
-            }
-            vec![KERN_SUCCESS, NOTIFY_STATUS_OK]
-        }
+        0 => vec![KERN_SUCCESS, NOTIFY_STATUS_OK],
         // _notify_server_register_plain(name, &token, &status)
         1 => {
             let token = n.register(name, Delivery::Check { changed: true });

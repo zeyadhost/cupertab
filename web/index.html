@@ -170,6 +170,12 @@ enter the root filesystem key for your own firmware. This browser remembers it a
   try { keyInput.value = localStorage.getItem(keyStorage) || ''; } catch (e) {}
   const enteredKey = () => keyInput.value.replace(/\s+/g, '');
   let firmwareReady = false;
+  let booted = false;
+  let bootInstallCount = 0;
+  let installSerial = 0;
+  let installQueued = 0;
+  let installWrites = Promise.resolve();
+  let prebootInstalls = [];
   let hasStopped = false;
   let hasCrashed = false;
   let clearingSavedData = false;
@@ -873,7 +879,7 @@ enter the root filesystem key for your own firmware. This browser remembers it a
     installLabel.classList.add('disabled');
     statusEl.textContent = 'Loading ' + file.name + '…';
     const booting = dir === '/touchHLE_ipsw';
-    const snapshotting = booting && snapshotMode && !installInput.files.length;
+    const snapshotting = booting && snapshotMode && !bootInstallCount;
     const digesting = booting && ipswDigest(file);
     const key = enteredKey();
     if (booting) globalThis.touchHLERootfsBlob = null;
@@ -902,6 +908,10 @@ enter the root filesystem key for your own firmware. This browser remembers it a
       window.touchHLEFirmwareReady = (extracted) => {
         if (hasStopped) return;
         firmwareReady = true;
+        booted = true;
+        installInput.disabled = false;
+        installLabel.classList.remove('disabled');
+        installLabel.firstChild.textContent = 'Add .ipa to home screen';
         try {
           localStorage.setItem(keyStorage, enteredKey());
           if (persistent) localStorage.setItem(lastIpswStorage, persistent.digest);
@@ -985,16 +995,40 @@ enter the root filesystem key for your own firmware. This browser remembers it a
   input.addEventListener('change', () => {
     if (input.files[0]) launch(input.files[0], '/touchHLE_apps', (path) => [path]);
   });
-  // IPAs picked before booting are installed onto SpringBoard's home screen.
+  // Queue IPAs as soon as they are picked. Before boot they become install
+  // arguments; after boot the kernel scans the same directory, so apps can be
+  // added without reloading the phone. Clearing the input makes successive
+  // picks cumulative instead of replacing the previous selection.
+  function queueInstalls(files) {
+    if (!files.length) return installWrites;
+    installWrites = installWrites.then(async () => {
+      try { Module.FS.mkdir('/touchHLE_install'); } catch (e) {}
+      let added = 0;
+      for (const ipa of files) {
+        const safe = ipa.name.replace(/[^A-Za-z0-9._-]/g, '_');
+        const path = '/touchHLE_install/' + Date.now() + '-' + (installSerial++) + '-' + safe;
+        Module.FS.writeFile(path, new Uint8Array(await ipa.arrayBuffer()));
+        if (!booted) prebootInstalls.push(path);
+        added++;
+      }
+      installQueued += added;
+      installLabel.firstChild.textContent = installQueued +
+        (installQueued === 1 ? ' app' : ' apps') + ' queued';
+    }).catch((e) => {
+      log('Could not queue an ipa: ' + (e && e.message || e));
+      statusEl.textContent = 'Could not queue an ipa.';
+    });
+    return installWrites;
+  }
   installInput.addEventListener('change', () => {
-    const n = installInput.files.length;
-    installLabel.firstChild.textContent = n
-      ? n + (n === 1 ? ' app' : ' apps') + ' to install'
-      : 'Add .ipa to home screen';
+    const files = Array.from(installInput.files);
+    installInput.value = '';
+    queueInstalls(files);
   });
   ipswInput.addEventListener('change', async () => {
     const file = ipswInput.files[0];
     if (!file) return;
+    await installWrites;
     const key = enteredKey();
     if (!/^[0-9a-fA-F]{72}$/.test(key)) {
       statusEl.textContent = 'Cupertab ships no Apple decryption keys. Enter the root filesystem ' +
@@ -1016,13 +1050,10 @@ enter the root filesystem key for your own firmware. This browser remembers it a
       ipswInput.value = '';
       return;
     }
-    const installs = [];
-    try { Module.FS.mkdir('/touchHLE_install'); } catch (e) {}
-    for (const ipa of installInput.files) {
-      const path = '/touchHLE_install/' + ipa.name.replace(/[^A-Za-z0-9._-]/g, '_');
-      Module.FS.writeFile(path, new Uint8Array(await ipa.arrayBuffer()));
-      installs.push('--install-ipa=' + path);
-    }
+    bootInstallCount = prebootInstalls.length;
+    const installs = prebootInstalls.map((path) => '--install-ipa=' + path);
+    prebootInstalls = [];
+    installQueued = 0;
     launch(file, '/touchHLE_ipsw',
       (path) => ['--boot-firmware=' + path, '--rootfs-key=' + key, ...installs]);
   });

@@ -10,7 +10,7 @@ use super::{read_bytes, Kernel};
 use crate::audio::openal as al;
 use crate::audio::openal::al_types::*;
 use crate::audio::openal::{OpenALContext, OpenALManager};
-use crate::audio::{AudioFile, AudioFormat};
+use crate::audio::{decode_ima4, AudioFile, AudioFormat};
 use std::collections::{HashMap, VecDeque};
 
 const PLAY: u32 = 24000;
@@ -111,6 +111,65 @@ struct AppQueue {
     callback_port: u32,
     buffers: VecDeque<PendingAppBuffer>,
     running: bool,
+}
+
+fn decode_app_audio(pcm: AppPcm, data: Vec<u8>) -> Option<(ALenum, Vec<u8>)> {
+    match pcm.format {
+        // kAudioFormatLinearPCM
+        0x6c70636d => {
+            let format = match (pcm.channels, pcm.bits) {
+                (1, 8) => al::AL_FORMAT_MONO8,
+                (1, 16) => al::AL_FORMAT_MONO16,
+                (2, 8) => al::AL_FORMAT_STEREO8,
+                (2, 16) => al::AL_FORMAT_STEREO16,
+                _ => {
+                    log!(
+                        "xnu: unsupported application PCM format: {} channels, {} bits",
+                        pcm.channels,
+                        pcm.bits
+                    );
+                    return None;
+                }
+            };
+            Some((format, data))
+        }
+        // kAudioFormatAppleIMA4. IMA4 packets are fixed 34-byte mono
+        // packets; stereo streams interleave left and right packets.
+        0x696d6134 => {
+            if !data.len().is_multiple_of(34) || !(1..=2).contains(&pcm.channels) {
+                log!(
+                    "xnu: invalid application IMA4 data: {} bytes, {} channels",
+                    data.len(),
+                    pcm.channels
+                );
+                return None;
+            }
+            let mut packets = data.chunks_exact(34);
+            let mut out = Vec::with_capacity((data.len() / 34) * 64 * 2);
+            if pcm.channels == 1 {
+                for packet in &mut packets {
+                    for sample in decode_ima4(packet.try_into().unwrap()) {
+                        out.extend_from_slice(&sample.to_le_bytes());
+                    }
+                }
+                Some((al::AL_FORMAT_MONO16, out))
+            } else {
+                while let (Some(left), Some(right)) = (packets.next(), packets.next()) {
+                    let left = decode_ima4(left.try_into().unwrap());
+                    let right = decode_ima4(right.try_into().unwrap());
+                    for (left, right) in left.iter().zip(right.iter()) {
+                        out.extend_from_slice(&left.to_le_bytes());
+                        out.extend_from_slice(&right.to_le_bytes());
+                    }
+                }
+                Some((al::AL_FORMAT_STEREO16, out))
+            }
+        }
+        format => {
+            log!("xnu: unsupported application audio format {format:#x}");
+            None
+        }
+    }
 }
 
 /// Process IDs are part of the key because each guest process has its own
@@ -256,30 +315,16 @@ impl SystemAudio {
     }
 
     fn play_app_pcm(&mut self, pid: u32, queue: u32, pcm: AppPcm, token: u32, data: Vec<u8>) {
-        if pcm.format != 0x6c70636d {
-            log!(
-                "xnu: unsupported application audio format {:#x}",
-                pcm.format
-            );
-            return;
-        }
         if data.is_empty() {
             return;
         }
-        let format = match (pcm.channels, pcm.bits) {
-            (1, 8) => al::AL_FORMAT_MONO8,
-            (1, 16) => al::AL_FORMAT_MONO16,
-            (2, 8) => al::AL_FORMAT_STEREO8,
-            (2, 16) => al::AL_FORMAT_STEREO16,
-            _ => {
-                log!(
-                    "xnu: unsupported application PCM format: {} channels, {} bits",
-                    pcm.channels,
-                    pcm.bits
-                );
-                return;
-            }
+        let byte_size = data.len() as u32;
+        let Some((format, data)) = decode_app_audio(pcm, data) else {
+            return;
         };
+        if data.is_empty() {
+            return;
+        }
         let existing = self
             .app_playing
             .iter()
@@ -321,7 +366,7 @@ impl SystemAudio {
                 playback.buffers.push_back(PlayingAppBuffer {
                     al_buffer: buffer,
                     token,
-                    byte_size: data.len() as u32,
+                    byte_size,
                 });
                 self.app_playing.push(playback);
                 log!(
@@ -366,7 +411,7 @@ impl SystemAudio {
             buffers: VecDeque::from([PlayingAppBuffer {
                 al_buffer: buffer,
                 token,
-                byte_size: data.len() as u32,
+                byte_size,
             }]),
         });
         log!(
@@ -657,6 +702,26 @@ mod tests {
             let want = (len >= pos + 4).then_some(1101);
             assert_eq!(parse_scalar(&msg[..len], 2), want, "length {len}");
         }
+    }
+
+    #[test]
+    fn ima4_application_audio_decodes_before_playback() {
+        let pcm = AppPcm {
+            sample_rate: 44100,
+            format: 0x696d6134,
+            channels: 1,
+            bits: 0,
+            volume: None,
+        };
+        let (format, decoded) = decode_app_audio(pcm, vec![0; 34]).unwrap();
+        assert_eq!(format, al::AL_FORMAT_MONO16);
+        assert_eq!(decoded.len(), 128);
+        assert!(decode_app_audio(pcm, vec![0; 33]).is_none());
+
+        let stereo = AppPcm { channels: 2, ..pcm };
+        let (format, decoded) = decode_app_audio(stereo, vec![0; 68]).unwrap();
+        assert_eq!(format, al::AL_FORMAT_STEREO16);
+        assert_eq!(decoded.len(), 256);
     }
 
     #[test]

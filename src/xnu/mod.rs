@@ -971,6 +971,9 @@ impl Kernel {
                 true
             }
         });
+        // Input polling may yield long enough for the browser to suspend us.
+        // Fold that into the guest clock before timestamping the sample.
+        self.skip_stall();
         self.hid_accelerometer(acceleration);
         for (phase, pos) in touches {
             self.hid_touch(phase, pos);

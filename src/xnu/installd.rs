@@ -57,6 +57,9 @@ pub fn msg(k: &mut Kernel, msg: &[u8]) -> Option<Vec<u8>> {
 
     let out = k.vm_allocate(0, data.len() as u32, 0, 1, "installd")?;
     write_bytes(&mut k.mem, out, &data);
+    // Cross-process receivers need their own copy of the out-of-line blob.
+    // The in-process SpringBoard client can use the original allocation.
+    let ool = data.clone();
     let mut m = Vec::with_capacity(0x40);
     for w in [
         0x8000_0000 | MACH_MSG_TYPE_MOVE_SEND,
@@ -82,7 +85,7 @@ pub fn msg(k: &mut Kernel, msg: &[u8]) -> Option<Vec<u8>> {
         m.extend(w.to_le_bytes());
     }
     if let Some(p) = k.ipc.ports.get_mut(&reply_port) {
-        p.queue.push_back((m, 1, Vec::new()));
+        p.queue.push_back((m, 1, vec![ool]));
     }
     None
 }
@@ -125,8 +128,14 @@ fn system_apps(fw: &Firmware) -> Dictionary {
 /// app bundle.
 fn user_apps(k: &Kernel) -> Dictionary {
     let mut apps = Dictionary::new();
-    let root = k.vfs.canonical(&k.fw, "/var/mobile/Applications");
-    let Ok(containers) = std::fs::read_dir(k.vfs.host_path(&root)) else {
+    let canonical_root = k.vfs.canonical(&k.fw, "/var/mobile/Applications");
+    // LaunchServices expects the public /var path, not the kernel's
+    // canonical /private/var spelling.
+    let root = canonical_root
+        .strip_prefix("/private/var")
+        .map(|rest| format!("/var{rest}"))
+        .unwrap_or_else(|| canonical_root.clone());
+    let Ok(containers) = std::fs::read_dir(k.vfs.host_path(&canonical_root)) else {
         return apps;
     };
     for container in containers.flatten() {
@@ -162,6 +171,24 @@ fn user_apps(k: &Kernel) -> Dictionary {
             info.insert("Path".into(), format!("{container}/{name}").into());
             info.insert("Container".into(), container.into());
             info.insert("ApplicationType".into(), "User".into());
+            if !info.contains_key("SignerIdentity") {
+                info.insert(
+                    "SignerIdentity".into(),
+                    "Apple iPhone OS Application Signing".into(),
+                );
+            }
+            if !info.contains_key("EnvironmentVariables") {
+                info.insert(
+                    "EnvironmentVariables".into(),
+                    Value::Dictionary(Dictionary::new()),
+                );
+            }
+            if !info.contains_key("Entitlements") {
+                info.insert("Entitlements".into(), Value::Dictionary(Dictionary::new()));
+            }
+            if !info.contains_key("ProfileValidated") {
+                info.insert("ProfileValidated".into(), true.into());
+            }
             apps.insert(id, Value::Dictionary(info));
         }
     }

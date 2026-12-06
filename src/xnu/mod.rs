@@ -140,6 +140,10 @@ pub struct Kernel {
     display_on: bool,
     last_tick: std::time::Instant,
     last_install_scan: std::time::Instant,
+    lsd_rebuild_active: bool,
+    lsd_rebuild_again: bool,
+    lsd_refresh_pending: bool,
+    lsd_refresh_due: Option<std::time::Instant>,
     /// The latest `now_ns()`, so a stall noticed late never rewinds the clock.
     last_now: std::cell::Cell<u64>,
     pub exit_status: Option<i32>,
@@ -230,6 +234,10 @@ impl Kernel {
             display_on: false,
             last_tick: std::time::Instant::now(),
             last_install_scan: std::time::Instant::now() - std::time::Duration::from_millis(500),
+            lsd_rebuild_active: false,
+            lsd_rebuild_again: false,
+            lsd_refresh_pending: false,
+            lsd_refresh_due: None,
             last_now: std::cell::Cell::new(0),
             exit_status: None,
             bsdthread_start: 0,
@@ -1073,10 +1081,61 @@ impl Kernel {
         }
     }
 
+    fn lsd_csstore_path(&self) -> std::path::PathBuf {
+        self.vfs.host_path(&self.vfs.canonical(
+            &self.fw,
+            "/var/mobile/Library/Caches/com.apple.LaunchServices-032.csstore",
+        ))
+    }
+
+    /// Rebuilds LaunchServices' application database. The firmware importer
+    /// only enumerates MobileInstallationLookup results while creating that
+    /// database; it does not rescan user applications on every lsd launch.
+    fn rebuild_launchservices(&mut self) {
+        if let Some(pid) = self.ipc.service_owners.get("com.apple.lsd").copied() {
+            self.kill_process(pid);
+        }
+        let _ = std::fs::remove_file(self.lsd_csstore_path());
+        self.start_on_demand("com.apple.lsd");
+        self.lsd_rebuild_active = true;
+        self.lsd_refresh_pending = true;
+        self.lsd_refresh_due = None;
+    }
+
+    /// Watches the rebuild and refreshes SpringBoard once registration and
+    /// icon-cache generation have had time to finish. An install during an
+    /// active rebuild is not guaranteed to be in that scan, so it queues one
+    /// more rebuild instead of killing lsd halfway through the database write.
+    fn service_launchservices_rebuild(&mut self) {
+        if self.lsd_rebuild_active && self.lsd_csstore_path().exists() {
+            self.lsd_rebuild_active = false;
+            if self.lsd_rebuild_again {
+                self.lsd_rebuild_again = false;
+                self.rebuild_launchservices();
+                return;
+            }
+            if self.lsd_refresh_pending && self.lsd_refresh_due.is_none() {
+                self.lsd_refresh_due =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
+            }
+        }
+        if self.lsd_refresh_pending
+            && self
+                .lsd_refresh_due
+                .is_some_and(|due| std::time::Instant::now() >= due)
+        {
+            self.patch_springboard_live_install();
+            notifyd::post(self, "com.apple.mobile.application_installed");
+            self.lsd_refresh_pending = false;
+            self.lsd_refresh_due = None;
+        }
+    }
+
     /// Installs IPAs the host page has dropped into `/touchHLE_install`.
     /// JavaScript writes there synchronously, so the scan is a polling hook
     /// rather than a filesystem notification.
     fn install_pending_ipas(&mut self) {
+        self.service_launchservices_rebuild();
         if self.last_install_scan.elapsed() < std::time::Duration::from_millis(500) {
             return;
         }
@@ -1085,6 +1144,7 @@ impl Kernel {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
+        let mut installed_any = false;
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_file()
@@ -1105,9 +1165,18 @@ impl Kernel {
                 }
             };
             let _ = std::fs::remove_file(&path);
-            if installed {
-                self.patch_springboard_live_install();
-                notifyd::post(self, "com.apple.mobile.application_installed");
+            installed_any |= installed;
+        }
+        if installed_any {
+            // Show the new entries immediately. Artwork depends on the
+            // LaunchServices rebuild and is refreshed when that finishes.
+            self.patch_springboard_live_install();
+            notifyd::post(self, "com.apple.mobile.application_installed");
+            if self.lsd_rebuild_active {
+                self.lsd_rebuild_again = true;
+                self.lsd_refresh_pending = true;
+            } else {
+                self.rebuild_launchservices();
             }
         }
     }

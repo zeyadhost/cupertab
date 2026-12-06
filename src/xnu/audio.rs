@@ -12,6 +12,10 @@ use crate::audio::openal::al_types::*;
 use crate::audio::openal::{OpenALContext, OpenALManager};
 use crate::audio::{decode_ima4, AudioFile, AudioFormat};
 use std::collections::{HashMap, VecDeque};
+use symphonia::core::audio::{Channels, Position};
+use symphonia::core::codecs::audio::well_known::CODEC_ID_MP3;
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder};
+use symphonia::core::packet::PacketRef;
 
 const PLAY: u32 = 24000;
 const SET_ACTION_DATA: u32 = 24002;
@@ -98,6 +102,8 @@ struct AppPcm {
 #[derive(Default)]
 struct PendingAppBuffer {
     token: u32,
+    byte_size: u32,
+    format: Option<ALenum>,
     data: Vec<u8>,
 }
 
@@ -111,6 +117,99 @@ struct AppQueue {
     callback_port: u32,
     buffers: VecDeque<PendingAppBuffer>,
     running: bool,
+    mp3_decoder: Option<Box<dyn AudioDecoder>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AppPacketDescription {
+    start: usize,
+    frames: u32,
+    byte_size: usize,
+}
+
+fn parse_packet_descriptions(data: &[u8], count: u32) -> Vec<AppPacketDescription> {
+    let available = data.len() / 16;
+    let count = if count == 0 {
+        available
+    } else {
+        (count as usize).min(available)
+    };
+    (0..count)
+        .map(|i| {
+            let pos = i * 16;
+            AppPacketDescription {
+                start: u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap()) as usize,
+                frames: le(data, pos + 8),
+                byte_size: le(data, pos + 12) as usize,
+            }
+        })
+        .collect()
+}
+
+fn decode_mp3_app_audio(
+    pcm: AppPcm,
+    data: &[u8],
+    packets: &[AppPacketDescription],
+    decoder: &mut Option<Box<dyn AudioDecoder>>,
+) -> Option<(ALenum, Vec<u8>)> {
+    let format = match pcm.channels {
+        1 => al::AL_FORMAT_MONO16,
+        2 => al::AL_FORMAT_STEREO16,
+        channels => {
+            log!("xnu: unsupported application MP3 channel count {channels}");
+            return None;
+        }
+    };
+    if decoder.is_none() {
+        let channels: Channels = if pcm.channels == 1 {
+            Position::FRONT_CENTER.into()
+        } else {
+            (Position::FRONT_LEFT | Position::FRONT_RIGHT).into()
+        };
+        let mut params = AudioCodecParameters::new();
+        params
+            .for_codec(CODEC_ID_MP3)
+            .with_sample_rate(pcm.sample_rate)
+            .with_channels(channels);
+        match symphonia::default::get_codecs().make_audio_decoder(&params, &Default::default()) {
+            Ok(new_decoder) => *decoder = Some(new_decoder),
+            Err(e) => {
+                log!("xnu: can't create application MP3 decoder: {e}");
+                return None;
+            }
+        }
+    }
+    let decoder = decoder.as_mut().unwrap();
+    let mut out = Vec::new();
+    for packet in packets {
+        let end = packet.start.checked_add(packet.byte_size)?;
+        if packet.byte_size == 0 || end > data.len() {
+            log!(
+                "xnu: invalid application MP3 packet range {}..{} of {} bytes",
+                packet.start,
+                end,
+                data.len()
+            );
+            return None;
+        }
+        let packet_ref = PacketRef::new(
+            0,
+            0.into(),
+            (packet.frames as u64).into(),
+            &data[packet.start..end],
+        );
+        let decoded = match decoder.decode_ref(&packet_ref) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                log!("xnu: application MP3 packet decode failed: {e}");
+                continue;
+            }
+        };
+        let mut bytes = Vec::with_capacity(decoded.capacity());
+        decoded.copy_bytes_to_vec_interleaved_as::<i16>(&mut bytes);
+        out.extend_from_slice(&bytes);
+    }
+    (!out.is_empty()).then_some((format, out))
 }
 
 fn decode_app_audio(pcm: AppPcm, data: Vec<u8>) -> Option<(ALenum, Vec<u8>)> {
@@ -315,12 +414,16 @@ impl SystemAudio {
         }
     }
 
-    fn play_app_pcm(&mut self, pid: u32, queue: u32, pcm: AppPcm, token: u32, data: Vec<u8>) {
-        if data.is_empty() {
+    fn play_app_pcm(&mut self, pid: u32, queue: u32, pcm: AppPcm, pending: PendingAppBuffer) {
+        if pending.data.is_empty() {
             return;
         }
-        let byte_size = data.len() as u32;
-        let Some((format, data)) = decode_app_audio(pcm, data) else {
+        let token = pending.token;
+        let byte_size = pending.byte_size;
+        let Some((format, data)) = (match pending.format {
+            Some(format) => Some((format, pending.data)),
+            None => decode_app_audio(pcm, pending.data),
+        }) else {
             return;
         };
         if data.is_empty() {
@@ -706,6 +809,57 @@ mod tests {
     }
 
     #[test]
+    fn mp3_packet_descriptions_parse_wire_layout() {
+        let mut data = Vec::new();
+        data.extend(4u64.to_le_bytes());
+        data.extend(1152u32.to_le_bytes());
+        data.extend(418u32.to_le_bytes());
+        assert_eq!(
+            parse_packet_descriptions(&data, 1),
+            [AppPacketDescription {
+                start: 4,
+                frames: 1152,
+                byte_size: 418,
+            }]
+        );
+    }
+
+    #[test]
+    fn mp3_application_audio_decodes_packets() {
+        let data = include_bytes!("../../tests/resources/sine-440.mp3");
+        let packets = [
+            AppPacketDescription {
+                start: 0,
+                frames: 1152,
+                byte_size: 417,
+            },
+            AppPacketDescription {
+                start: 417,
+                frames: 1152,
+                byte_size: 418,
+            },
+            AppPacketDescription {
+                start: 835,
+                frames: 1152,
+                byte_size: 418,
+            },
+        ];
+        let pcm = AppPcm {
+            sample_rate: 44100,
+            format: 0x2e6d7033,
+            channels: 2,
+            bits: 0,
+            volume: None,
+        };
+        let mut decoder = None;
+        let (format, decoded) = decode_mp3_app_audio(pcm, data, &packets, &mut decoder).unwrap();
+        assert_eq!(format, al::AL_FORMAT_STEREO16);
+        assert!(!decoded.is_empty());
+        assert_eq!(decoded.len() % 4, 0);
+        assert!(decoder.is_some());
+    }
+
+    #[test]
     fn ima4_application_audio_decodes_before_playback() {
         let pcm = AppPcm {
             sample_rate: 44100,
@@ -925,6 +1079,10 @@ impl Kernel {
                 if let Some(queue) = scalar(0) {
                     if let Some(state) = self.audio.app_queues.get_mut(&(self.pid, queue)) {
                         state.buffers.clear();
+                        // Flushing or resetting abandons the compressed packet
+                        // stream, so the next MP3 enqueue starts a fresh
+                        // decoder rather than depending on missing packets.
+                        state.mp3_decoder = None;
                     }
                 }
                 Some(reply(msg, &[0], &[]))
@@ -1051,7 +1209,7 @@ impl Kernel {
         if buffer_queue != queue {
             return Some(reply(msg, &[KERN_INVALID_ARGUMENT], &[]));
         }
-        // The complex descriptor can describe optional packet metadata. PCM
+        // The complex descriptor carries optional packet metadata. PCM
         // clients report their sample byte count as scalar 2 and share the
         // samples through the POSIX shm object named after the buffer token.
         let (descriptor_address, descriptor_size) = if msg.len() >= 36 {
@@ -1059,12 +1217,19 @@ impl Kernel {
         } else {
             (0, 0)
         };
-        let scalar_size = scalar(2).unwrap_or(0);
-        let size = if scalar_size != 0 {
-            scalar_size
+        let packet_descriptions = if state.format == 0x2e6d7033
+            && descriptor_address != 0
+            && descriptor_size != 0
+            && descriptor_size <= 65536
+        {
+            parse_packet_descriptions(
+                &read_bytes(&self.mem, descriptor_address, descriptor_size),
+                scalar(3).unwrap_or(0),
+            )
         } else {
-            descriptor_size
+            Vec::new()
         };
+        let size = scalar(2).unwrap_or(0);
         let shm_name = format!("AppleAudioQueue.{}.{token}", self.pid);
         let shm_address = self.vfs.shm.get(&shm_name).and_then(|shm| {
             self.vfs
@@ -1073,10 +1238,8 @@ impl Kernel {
                 .find(|map| map.pid == self.pid && std::rc::Rc::ptr_eq(&map.shm, shm))
                 .map(|map| map.addr)
         });
-        let address = if descriptor_size == size && descriptor_address != 0 {
-            descriptor_address
-        } else {
-            shm_address.unwrap_or(descriptor_address)
+        let Some(address) = shm_address else {
+            return Some(reply(msg, &[KERN_INVALID_ARGUMENT], &[]));
         };
         if size == 0 {
             return Some(reply(msg, &[0], &[]));
@@ -1086,18 +1249,45 @@ impl Kernel {
         }
         let data = read_bytes(&self.mem, address, size);
         if !data.is_empty() {
-            state.buffers.push_back(PendingAppBuffer { token, data });
-            if state.running {
-                if let Some(pending) = state.buffers.pop_front() {
-                    let pcm = AppPcm {
-                        sample_rate: state.sample_rate as u32,
-                        format: state.format,
-                        channels: state.channels,
-                        bits: state.bits,
-                        volume: state.volume,
-                    };
-                    self.audio
-                        .play_app_pcm(self.pid, queue, pcm, pending.token, pending.data);
+            let mut pending = PendingAppBuffer {
+                token,
+                byte_size: size,
+                format: None,
+                data,
+            };
+            if state.format == 0x2e6d7033 {
+                let pcm = AppPcm {
+                    sample_rate: state.sample_rate as u32,
+                    format: state.format,
+                    channels: state.channels,
+                    bits: state.bits,
+                    volume: state.volume,
+                };
+                if packet_descriptions.is_empty() {
+                    log!("xnu: application MP3 enqueue has no packet descriptions");
+                } else if let Some((format, decoded)) = decode_mp3_app_audio(
+                    pcm,
+                    &pending.data,
+                    &packet_descriptions,
+                    &mut state.mp3_decoder,
+                ) {
+                    pending.format = Some(format);
+                    pending.data = decoded;
+                }
+            }
+            if state.format != 0x2e6d7033 || pending.format.is_some() {
+                state.buffers.push_back(pending);
+                if state.running {
+                    if let Some(pending) = state.buffers.pop_front() {
+                        let pcm = AppPcm {
+                            sample_rate: state.sample_rate as u32,
+                            format: state.format,
+                            channels: state.channels,
+                            bits: state.bits,
+                            volume: state.volume,
+                        };
+                        self.audio.play_app_pcm(self.pid, queue, pcm, pending);
+                    }
                 }
             }
         }
@@ -1121,8 +1311,7 @@ impl Kernel {
         };
         let pending: Vec<_> = state.buffers.drain(..).collect();
         for buffer in pending {
-            self.audio
-                .play_app_pcm(self.pid, queue, pcm, buffer.token, buffer.data);
+            self.audio.play_app_pcm(self.pid, queue, pcm, buffer);
         }
     }
 }

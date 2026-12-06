@@ -24,7 +24,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE"
           git clone "${{ github.server_url }}/${{ github.repository }}" "$GITHUB_WORKSPACE"
           cd "$GITHUB_WORKSPACE"
-          git fetch origin "$GITHUB_REF"
+          git fetch origin "$GITHUB_SHA"
           git checkout "$GITHUB_SHA" # avoid race condition if branch/tag changes
       - name: Install clang-format
         run: brew install clang-format
@@ -104,7 +104,7 @@ jobs:
         mkdir -p "$GITHUB_WORKSPACE"
         git clone "${{ github.server_url }}/${{ github.repository }}" "$GITHUB_WORKSPACE"
         cd "$GITHUB_WORKSPACE"
-        git fetch origin "$GITHUB_REF"
+        git fetch origin "$GITHUB_SHA"
         git checkout "$GITHUB_SHA" # avoid race condition if branch/tag changes
     - name: Check formatting
       run: dev-scripts/format.sh --check
@@ -213,7 +213,7 @@ jobs:
         mkdir -p "$GITHUB_WORKSPACE"
         git clone "${{ github.server_url }}/${{ github.repository }}" "$GITHUB_WORKSPACE"
         cd "$GITHUB_WORKSPACE"
-        git fetch origin "$GITHUB_REF"
+        git fetch origin "$GITHUB_SHA"
         git checkout "$GITHUB_SHA" # avoid race condition if branch/tag changes
     # Apparently the Windows runner already has clang-format? That's nice.
     - name: Check formatting

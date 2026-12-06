@@ -599,8 +599,12 @@ impl Interp {
         if d == 0 || remaining < 8 {
             return None;
         }
-        let shift = d.leading_zeros().wrapping_sub(n.leading_zeros());
-        let count = 15 + 2 * shift.min(31);
+        let count = if n <= d || d & (d - 1) == 0 {
+            7
+        } else {
+            let shift = d.leading_zeros().wrapping_sub(n.leading_zeros());
+            15 + 2 * shift.min(31)
+        };
         if u64::from(count) > remaining {
             return None;
         }
@@ -1093,12 +1097,13 @@ mod tests {
     #[test]
     fn integer_division_helpers() {
         let mut mem = Mem::new();
-        for (n, d) in [(0, 1), (7, 3), (u32::MAX, 2), (123, 500)] {
+        for (n, d, expected) in [(0, 1, 7), (7, 3, 17), (u32::MAX, 2, 7), (123, 500, 7)] {
             let mut cpu = Interp::new();
             [cpu.regs[0], cpu.regs[1], cpu.regs[14], cpu.regs[15]] = [n, d, RETURN, ENTRY];
             cpu.natives = Natives::new(vec![(ENTRY, Routine::Umodsi3)]);
-            assert!(cpu.run_native(&mut mem, u64::MAX).is_some());
+            let steps = cpu.run_native(&mut mem, u64::MAX).unwrap();
             assert_eq!(cpu.regs[0], n % d);
+            assert_eq!(steps, expected);
         }
     }
 

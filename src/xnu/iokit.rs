@@ -138,6 +138,13 @@ fn strings(parts: &[&str]) -> Prop {
     Prop::Data(v)
 }
 
+/// Device-tree identity strings are fixed-capacity NUL-padded fields.
+fn fixed_string32(s: &str) -> Prop {
+    let mut v = vec![0; 32];
+    v[..s.len()].copy_from_slice(s.as_bytes());
+    Prop::Data(v)
+}
+
 impl Registry {
     pub fn new(info: &IpswInfo) -> Registry {
         let board = info.board_config.to_ascii_uppercase();
@@ -157,22 +164,24 @@ impl Registry {
             hid_queues: Default::default(),
             accelerometer_sequence: 0,
         };
-        let root = r.add(
-            None,
-            "device-tree",
-            "IOPlatformExpertDevice",
-            vec![
-                (
-                    "compatible",
-                    strings(&[&board, &info.product_type, "AppleARM"]),
-                ),
-                ("model", strings(&[&info.product_type])),
-                ("name", strings(&["device-tree"])),
-                ("target-type", strings(&[&target])),
-                ("platform-name", strings(&[&info.platform])),
-                ("serial-number", strings(&["TOUCHHLE000"])),
-            ],
-        );
+        let mut root_props = vec![
+            (
+                "compatible",
+                strings(&[&board, &info.product_type, "AppleARM"]),
+            ),
+            ("model", strings(&[&info.product_type])),
+            ("name", strings(&["device-tree"])),
+            ("target-type", strings(&[&target])),
+            ("platform-name", strings(&[&info.platform])),
+            ("serial-number", fixed_string32("88014000Y7H")),
+            ("IOPlatformSerialNumber", Prop::Str("88014000Y7H".into())),
+        ];
+        if info.product_type == "iPhone1,2" {
+            // The nearly-empty data volume is sized like the 8 GB iPhone 3G,
+            // whose US model prefix is MB046.
+            root_props.push(("model-number", fixed_string32("MB046")));
+        }
+        let root = r.add(None, "device-tree", "IOPlatformExpertDevice", root_props);
         // The LCD controller each SoC family has.
         let clcd = match info.platform.as_str() {
             "s5l8900x" => "AppleH1CLCD",
@@ -1605,7 +1614,30 @@ fn hid_enqueue(mem: &mut Mem, addr: u32, data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::firmware::IpswInfo;
     use crate::xnu::read_bytes;
+
+    #[test]
+    fn platform_identity_properties_match_mobilegestalt_keys() {
+        let info = IpswInfo {
+            product_type: "iPhone1,2".into(),
+            product_version: "4.2.1".into(),
+            build: "8C148".into(),
+            rootfs_name: "rootfs.dmg".into(),
+            board_config: "n82ap".into(),
+            platform: "s5l8900x".into(),
+        };
+        let registry = Registry::new(&info);
+        let prop = |key: &str| registry.prop(0, key);
+        assert!(matches!(
+            prop("model-number"),
+            Some(Prop::Data(value)) if value.starts_with(b"MB046\0")
+        ));
+        assert!(matches!(
+            prop("IOPlatformSerialNumber"),
+            Some(Prop::Str(value)) if value == "88014000Y7H"
+        ));
+    }
 
     fn old_draw_quad(mem: &mut Mem, src: MbxSurface, dst: MbxSurface, w: &[u32]) {
         let f = |i: usize| f32::from_bits(w[i]);

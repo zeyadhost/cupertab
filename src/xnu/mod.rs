@@ -904,10 +904,17 @@ impl Kernel {
                 unsafe { emscripten_run_script(script.as_ptr()) };
             }
         }
+        let options = crate::options::Options::default();
+        let Some(acceleration) = self
+            .window
+            .as_ref()
+            .map(|window| window.get_acceleration(&options))
+        else {
+            return;
+        };
         let Some(window) = self.window.as_mut() else {
             return;
         };
-        let options = crate::options::Options::default();
         window.poll_for_events(&options);
         let (width, height) = self
             .iokit
@@ -964,6 +971,10 @@ impl Kernel {
                 true
             }
         });
+        // Input polling may yield long enough for the browser to suspend us.
+        // Fold that into the guest clock before timestamping the sample.
+        self.skip_stall();
+        self.hid_accelerometer(acceleration);
         for (phase, pos) in touches {
             self.hid_touch(phase, pos);
         }

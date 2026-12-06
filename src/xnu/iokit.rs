@@ -73,6 +73,8 @@ pub struct Registry {
     /// Mapped HID event queues (`IODataQueueMemory`), by connection port.
     /// Each HID connection's event queue: the mapping process and address.
     pub hid_queues: std::collections::HashMap<u32, (u32, u32)>,
+    /// Sequence number of the latest accelerometer sample.
+    pub accelerometer_sequence: u32,
 }
 
 /// A framebuffer vsync callback, sent at 60 Hz as an async completion.
@@ -153,6 +155,7 @@ impl Registry {
             notify_ports: Default::default(),
             vsyncs: Default::default(),
             hid_queues: Default::default(),
+            accelerometer_sequence: 0,
         };
         let root = r.add(
             None,
@@ -1471,6 +1474,40 @@ impl Kernel {
         }
         digitizer_record(&mut data, HAND, phase, pos);
         digitizer_record(&mut data, FINGER, phase, pos);
+        self.hid_post(&data);
+    }
+
+    /// Reports one accelerometer sample, as the motion event layout
+    /// `IOHIDEventCreateWithData` copies into an `IOHIDEvent`. The axes are
+    /// fixed-point g-force values in UIAcceleration's coordinate system.
+    pub fn hid_accelerometer(&mut self, (x, y, z): (f32, f32, f32)) {
+        const ACCELEROMETER_EVENT: u32 = 13;
+        let time = self.absolute_time();
+        self.iokit.accelerometer_sequence = self.iokit.accelerometer_sequence.wrapping_add(1);
+        let sequence = self.iokit.accelerometer_sequence;
+        let fixed = |f: f32| (f * 65536.0) as i32 as u32;
+        let mut data = Vec::new();
+        let words = [
+            time as u32,
+            (time >> 32) as u32,
+            0,
+            0,
+            0,
+            1,
+            0x28,
+            ACCELEROMETER_EVENT,
+            0,
+            0,
+            fixed(x),
+            fixed(y),
+            fixed(z),
+            0,
+            0,
+            sequence,
+        ];
+        for w in words {
+            data.extend(w.to_le_bytes());
+        }
         self.hid_post(&data);
     }
 

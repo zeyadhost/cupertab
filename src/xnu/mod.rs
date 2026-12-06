@@ -904,10 +904,17 @@ impl Kernel {
                 unsafe { emscripten_run_script(script.as_ptr()) };
             }
         }
+        let options = crate::options::Options::default();
+        let Some(acceleration) = self
+            .window
+            .as_ref()
+            .map(|window| window.get_acceleration(&options))
+        else {
+            return;
+        };
         let Some(window) = self.window.as_mut() else {
             return;
         };
-        let options = crate::options::Options::default();
         window.poll_for_events(&options);
         let (width, height) = self
             .iokit
@@ -964,6 +971,7 @@ impl Kernel {
                 true
             }
         });
+        self.hid_accelerometer(acceleration);
         for (phase, pos) in touches {
             self.hid_touch(phase, pos);
         }

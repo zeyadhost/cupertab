@@ -1255,6 +1255,7 @@ impl Kernel {
                 format: None,
                 data,
             };
+            let mut mp3_failed = false;
             if state.format == 0x2e6d7033 {
                 let pcm = AppPcm {
                     sample_rate: state.sample_rate as u32,
@@ -1265,6 +1266,7 @@ impl Kernel {
                 };
                 if packet_descriptions.is_empty() {
                     log!("xnu: application MP3 enqueue has no packet descriptions");
+                    mp3_failed = true;
                 } else if let Some((format, decoded)) = decode_mp3_app_audio(
                     pcm,
                     &pending.data,
@@ -1273,9 +1275,21 @@ impl Kernel {
                 ) {
                     pending.format = Some(format);
                     pending.data = decoded;
+                } else {
+                    mp3_failed = true;
                 }
             }
-            if state.format != 0x2e6d7033 || pending.format.is_some() {
+            if mp3_failed {
+                // Decode failures consume compressed input asynchronously;
+                // they must not strand the client's buffer forever.
+                let callback_port = state.callback_port;
+                if callback_port != 0 {
+                    let msg = app_audio_callback_message(callback_port, queue, token, size);
+                    if let Some(port) = self.ipc.ports.get_mut(&callback_port) {
+                        port.queue.push_back((msg, 0, Vec::new()));
+                    }
+                }
+            } else {
                 state.buffers.push_back(pending);
                 if state.running {
                     if let Some(pending) = state.buffers.pop_front() {

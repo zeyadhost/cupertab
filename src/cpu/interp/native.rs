@@ -38,6 +38,9 @@ pub(super) enum Routine {
     MethodSearch,
     Udivsi3,
     StringHash,
+    PngSub32Loop,
+    RgbaSwizzleLoop,
+    Umodsi3,
 }
 
 impl Routine {
@@ -47,7 +50,12 @@ impl Routine {
     pub(super) fn exact(self) -> bool {
         matches!(
             self,
-            Routine::ObjcMsgSend | Routine::MethodSearch | Routine::Udivsi3 | Routine::StringHash
+            Routine::ObjcMsgSend
+                | Routine::MethodSearch
+                | Routine::Udivsi3
+                | Routine::StringHash
+                | Routine::PngSub32Loop
+                | Routine::RgbaSwizzleLoop
         )
     }
 }
@@ -55,7 +63,7 @@ impl Routine {
 /// (routine, image, symbol, offset of the entry from the symbol, start and
 /// length of the code it models, FNV-1a of that code). An entry with bit 0
 /// set is Thumb code.
-const CHECKED: [(Routine, &[u8], &[u8], u32, u32, usize, u64); 4] = [
+const CHECKED: [(Routine, &[u8], &[u8], u32, u32, usize, u64); 5] = [
     (
         Routine::ObjcMsgSend,
         b"/usr/lib/libobjc.A.dylib",
@@ -92,6 +100,15 @@ const CHECKED: [(Routine, &[u8], &[u8], u32, u32, usize, u64); 4] = [
         0x54,
         0x7c74_181d_452e_0e05,
     ),
+    (
+        Routine::Umodsi3,
+        b"/usr/lib/libSystem.B.dylib",
+        b"___umodsi3",
+        0,
+        0,
+        0x138,
+        0x9994_cae1_5095_2415,
+    ),
 ];
 
 /// FNV-1a of the 1200 bytes of iOS 4.2.1's inflate_fast (literal pool
@@ -100,6 +117,15 @@ const CHECKED: [(Routine, &[u8], &[u8], u32, u32, usize, u64); 4] = [
 const INFLATE_FAST_HASH: u64 = 0x5b74_0641_b09e_bc07;
 const INFLATE_FAST_LEN: usize = 1200;
 const INFLATE_FAST_START: [u8; 8] = [0x70, 0x4f, 0x2d, 0xe9, 0x34, 0xd0, 0x4d, 0xe2];
+
+/// iOS 4.2.1 ImageIO's 32-bit PNG Sub filter loop and RGBA channel-swap
+/// loop, both found by the content of their code.
+const PNG_SUB32_LOOP_HASH: u64 = 0x9053_4aa2_a57a_aa47;
+const PNG_SUB32_LOOP_LEN: usize = 44;
+const PNG_SUB32_LOOP_START: [u8; 8] = [0x04, 0x20, 0x82, 0xe2, 0x04, 0xc0, 0x8c, 0xe2];
+const RGBA_SWIZZLE_LOOP_HASH: u64 = 0x3645_438f_20af_8d06;
+const RGBA_SWIZZLE_LOOP_LEN: usize = 52;
+const RGBA_SWIZZLE_LOOP_START: [u8; 8] = [0x02, 0x30, 0x51, 0xe5, 0x01, 0xc0, 0x8c, 0xe2];
 
 pub(super) struct Natives {
     /// Bit `pc >> 2 & 4095` is set for each entry, so most branches cost one
@@ -138,6 +164,26 @@ impl Natives {
             .and_then(|header| cache.inflate_fast(header))
         {
             entries.push((addr, Routine::InflateFast));
+        }
+        if let Some(header) = cache.image(b"/System/Library/Frameworks/ImageIO.framework/ImageIO") {
+            for (routine, start, len, hash) in [
+                (
+                    Routine::PngSub32Loop,
+                    PNG_SUB32_LOOP_START,
+                    PNG_SUB32_LOOP_LEN,
+                    PNG_SUB32_LOOP_HASH,
+                ),
+                (
+                    Routine::RgbaSwizzleLoop,
+                    RGBA_SWIZZLE_LOOP_START,
+                    RGBA_SWIZZLE_LOOP_LEN,
+                    RGBA_SWIZZLE_LOOP_HASH,
+                ),
+            ] {
+                if let Some(addr) = cache.code(header, start, len, hash) {
+                    entries.push((addr, routine));
+                }
+            }
         }
         for (routine, image, symbol, entry, start, len, hash) in CHECKED {
             let Some(addr) = cache
@@ -247,21 +293,28 @@ impl<'a> Cache<'a> {
         Some(found)
     }
 
-    /// Address of zlib's static inflate_fast in an image's text segment.
-    fn inflate_fast(&self, header: usize) -> Option<u32> {
+    /// Address of code in an image's text segment with an exact hash.
+    fn code(&self, header: usize, start_bytes: [u8; 8], len: usize, hash: u64) -> Option<u32> {
         let (addr, size) = self.commands(header).find_map(|(cmd, at)| {
             (cmd == 1 && self.0.get(at + 8..at + 24)? == b"__TEXT\0\0\0\0\0\0\0\0\0\0")
                 .then(|| Some((self.u32_at(at + 24)?, self.u32_at(at + 28)? as usize)))?
         })?;
         let start = self.file_offset(addr)?;
         let text = self.0.get(start..start.checked_add(size)?)?;
-        (0..text.len().saturating_sub(INFLATE_FAST_LEN))
+        (0..text.len().saturating_sub(len))
             .step_by(4)
-            .find(|&at| {
-                text[at..].starts_with(&INFLATE_FAST_START)
-                    && fnv1a(&text[at..at + INFLATE_FAST_LEN]) == INFLATE_FAST_HASH
-            })
+            .find(|&at| text[at..].starts_with(&start_bytes) && fnv1a(&text[at..at + len]) == hash)
             .map(|at| addr + at as u32)
+    }
+
+    /// Address of zlib's static inflate_fast in an image's text segment.
+    fn inflate_fast(&self, header: usize) -> Option<u32> {
+        self.code(
+            header,
+            INFLATE_FAST_START,
+            INFLATE_FAST_LEN,
+            INFLATE_FAST_HASH,
+        )
     }
 }
 
@@ -305,6 +358,9 @@ impl Interp {
             Routine::MethodSearch => return self.method_search(mem, remaining),
             Routine::Udivsi3 => return self.udivsi3(mem, remaining),
             Routine::StringHash => return self.string_hash(mem, remaining),
+            Routine::PngSub32Loop => return self.png_sub32_loop(mem, remaining),
+            Routine::RgbaSwizzleLoop => return self.rgba_swizzle_loop(mem, remaining),
+            Routine::Umodsi3 => return self.umodsi3(remaining),
             Routine::Memmove => {
                 if r2 != 0 && r0 != r1 {
                     if !plain(mem, r0, r2) || !plain(mem, r1, r2) {
@@ -534,6 +590,119 @@ impl Interp {
         self.regs[15] = entry + 0x54;
         self.branched = true;
         Some(count as u32)
+    }
+
+    /// libgcc's __umodsi3. The guest routine is a shift-and-subtract loop;
+    /// host division produces the same remainder for a nonzero divisor.
+    fn umodsi3(&mut self, remaining: u64) -> Option<u32> {
+        let [n, d] = [self.regs[0], self.regs[1]];
+        if d == 0 || remaining < 8 {
+            return None;
+        }
+        let shift = d.leading_zeros().wrapping_sub(n.leading_zeros());
+        let count = 15 + 2 * shift.min(31);
+        if u64::from(count) > remaining {
+            return None;
+        }
+        self.regs[0] = if d == 1 { 0 } else { n % d };
+        self.bx(self.regs[14]);
+        Some(count)
+    }
+
+    /// ImageIO's 32-bit PNG Sub filter loop: each output word is the prior
+    /// output word plus the input word, with independent wrapping byte lanes.
+    fn png_sub32_loop(&mut self, mem: &mut Mem, remaining: u64) -> Option<u32> {
+        let entry = self.regs[15];
+        let [mut r2, mut r5, mut sb, fp, mut ip, mut lr] =
+            [2, 5, 9, 11, 12, 14].map(|r| self.regs[r]);
+        if fp <= ip {
+            return None;
+        }
+        let iterations = (fp - ip).div_ceil(4);
+        let bytes = iterations.checked_mul(4)?;
+        if !plain(mem, r5.wrapping_sub(4), bytes) || !plain(mem, sb.wrapping_sub(4), bytes) {
+            return None;
+        }
+        let count = u32::try_from(11 * u64::from(iterations)).ok()?;
+        if u64::from(count) > remaining {
+            return None;
+        }
+        let (mut r1, mut r3, mut sl) = (0, 0, 0);
+        for _ in 0..iterations {
+            r2 = r2.wrapping_add(4);
+            ip = ip.wrapping_add(4);
+            let input = mem.cpu_read::<4>(r5.wrapping_sub(4))?;
+            let mut sum = lr.to_le_bytes();
+            let mut ge = 0;
+            for (i, (byte, input)) in sum.iter_mut().zip(input).enumerate() {
+                let signed = *byte as i8 as i32 + input as i8 as i32;
+                ge |= u32::from(signed >= 0) << i;
+                *byte = byte.wrapping_add(input);
+            }
+            self.ge = ge;
+            lr = u32::from_le_bytes(sum);
+            r1 = u32::from_le_bytes(input);
+            if !mem.cpu_write(sb.wrapping_sub(4), sum) {
+                return None;
+            }
+            sl = r5;
+            r3 = sb;
+            r5 = r5.wrapping_add(4);
+            sb = sb.wrapping_add(4);
+        }
+        for (r, value) in [
+            (1, r1),
+            (2, r2),
+            (3, r3),
+            (5, r5),
+            (9, sb),
+            (10, sl),
+            (12, ip),
+            (14, lr),
+        ] {
+            self.regs[r] = value;
+        }
+        self.compare(ip, fp);
+        self.regs[15] = entry + PNG_SUB32_LOOP_LEN as u32;
+        self.branched = true;
+        Some(count)
+    }
+
+    /// ImageIO's RGBA channel-swap loop, copying pixels as [blue, green,
+    /// red, alpha] from one row buffer to another.
+    fn rgba_swizzle_loop(&mut self, mem: &mut Mem, remaining: u64) -> Option<u32> {
+        let entry = self.regs[15];
+        let [mut r1, mut r2, mut ip, width] = [1, 2, 12, 14].map(|r| self.regs[r]);
+        if ip >= width {
+            return None;
+        }
+        let iterations = width - ip;
+        let bytes = iterations.checked_mul(4)?;
+        if !plain(mem, r1.wrapping_sub(4), bytes) || !plain(mem, r2.wrapping_sub(4), bytes) {
+            return None;
+        }
+        let count = u32::try_from(13 * u64::from(iterations)).ok()?;
+        if u64::from(count) > remaining {
+            return None;
+        }
+        let mut r3 = 0;
+        for _ in 0..iterations {
+            let [s0, s1, s2, s3] = mem.cpu_read::<4>(r1.wrapping_sub(4))?;
+            if !mem.cpu_write(r2.wrapping_sub(4), [s2, s1, s0, s3]) {
+                return None;
+            }
+            r3 = u32::from(s3);
+            ip = ip.wrapping_add(1);
+            r1 = r1.wrapping_add(4);
+            r2 = r2.wrapping_add(4);
+        }
+        for (r, value) in [(1, r1), (2, r2), (3, r3), (12, ip)] {
+            self.regs[r] = value;
+        }
+        self.compare(ip, width);
+        self.regs[15] = entry + RGBA_SWIZZLE_LOOP_LEN as u32;
+        self.branched = true;
+        Some(count)
     }
 
     /// inflate_fast(strm, start) of zlib 1.2.3 as compiled in iOS 4.2.1,
@@ -922,6 +1091,18 @@ mod tests {
     }
 
     #[test]
+    fn integer_division_helpers() {
+        let mut mem = Mem::new();
+        for (n, d) in [(0, 1), (7, 3), (u32::MAX, 2), (123, 500)] {
+            let mut cpu = Interp::new();
+            [cpu.regs[0], cpu.regs[1], cpu.regs[14], cpu.regs[15]] = [n, d, RETURN, ENTRY];
+            cpu.natives = Natives::new(vec![(ENTRY, Routine::Umodsi3)]);
+            assert!(cpu.run_native(&mut mem, u64::MAX).is_some());
+            assert_eq!(cpu.regs[0], n % d);
+        }
+    }
+
+    #[test]
     fn faults_are_left_to_the_guest() {
         let mut mem = Mem::new();
         mem.set_null_segment_size(0x1000);
@@ -1056,10 +1237,18 @@ mod tests {
             Routine::Memset,
             Routine::Bzero,
             Routine::StringHash,
+            Routine::PngSub32Loop,
+            Routine::RgbaSwizzleLoop,
+            Routine::Umodsi3,
         ]
         .map(|r| (r, entry(r)))
         .into();
         assert!(natives.entries.iter().any(|e| e.1 == Routine::InflateFast));
+        assert!(natives.entries.iter().any(|e| e.1 == Routine::PngSub32Loop));
+        assert!(natives
+            .entries
+            .iter()
+            .any(|e| e.1 == Routine::RgbaSwizzleLoop));
         let stack = [(STACK - 128, 128)];
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let mut totals = std::collections::HashMap::new();
@@ -1162,6 +1351,43 @@ mod tests {
                         }
                         regions.push((HEAP, 0x8200));
                     }
+                    Routine::PngSub32Loop => {
+                        let fill: Vec<u8> = (0..0x4000).map(|_| rng.next() as u8).collect();
+                        mem.bytes_at_mut(Ptr::from_bits(HEAP), 0x4000)
+                            .copy_from_slice(&fill);
+                        let iterations = 1 + rng.below(24);
+                        let ip = 4 * rng.below(4);
+                        cpu.regs[12] = ip;
+                        cpu.regs[11] = ip + 4 * iterations - rng.below(4);
+                        cpu.regs[2] = rng.next();
+                        cpu.regs[14] = rng.next();
+                        cpu.regs[5] = HEAP + 0x104 + 4 * rng.below(8);
+                        cpu.regs[9] = if rng.below(2) == 0 {
+                            cpu.regs[5] + 4
+                        } else {
+                            HEAP + 0x2004 + 4 * rng.below(8)
+                        };
+                        regions.push((HEAP, 0x4000));
+                    }
+                    Routine::RgbaSwizzleLoop => {
+                        let fill: Vec<u8> = (0..0x4000).map(|_| rng.next() as u8).collect();
+                        mem.bytes_at_mut(Ptr::from_bits(HEAP), 0x4000)
+                            .copy_from_slice(&fill);
+                        let width = 1 + rng.below(40);
+                        cpu.regs[14] = width;
+                        cpu.regs[12] = rng.below(width);
+                        cpu.regs[1] = HEAP + 0x104 + 4 * rng.below(8);
+                        cpu.regs[2] = HEAP + 0x2004 + 4 * rng.below(8);
+                        regions.push((HEAP, 0x4000));
+                    }
+                    Routine::Umodsi3 => {
+                        cpu.regs[0] = rng.value();
+                        cpu.regs[1] = if rng.below(4) == 0 {
+                            1 + rng.below(0x100)
+                        } else {
+                            rng.value() | 1
+                        };
+                    }
                     Routine::InflateFast => unreachable!(),
                 }
                 let Some((native, guest, steps)) = differ(&mut cpu, &mut mem, routine, &regions)
@@ -1183,10 +1409,17 @@ mod tests {
                     // registers, sp, pc, the instruction set and memory
                     // above the stack pointer.
                     let abi = |s: &State| {
-                        let r = [0, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15].map(|i| s.0[i]);
+                        let r = [0, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15]
+                            .map(|i| s.0[i])
+                            .to_vec();
                         (r, s.1 & 0x20, s.2[128..].to_vec())
                     };
-                    assert!(abi(&native) == abi(&guest), "{routine:?} differs");
+                    assert!(
+                        abi(&native) == abi(&guest),
+                        "{routine:?} differs: native {:08x?} guest {:08x?}",
+                        abi(&native),
+                        abi(&guest)
+                    );
                 }
             }
             assert!(ran > 0);

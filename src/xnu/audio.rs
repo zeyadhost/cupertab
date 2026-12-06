@@ -784,6 +784,44 @@ impl Kernel {
                 Some(reply(msg, &[0], &[]))
             }
             9806 => self.enqueue_app_audio_buffer(msg, scalar),
+            9816 => {
+                if let Some(queue) = scalar(0) {
+                    log!(
+                        "xnu: application audio queue {queue} set property {:#x} ({} bytes)",
+                        scalar(1).unwrap_or(0),
+                        scalar(2).unwrap_or(0)
+                    );
+                }
+                // Most output properties are hints or decoder metadata. They
+                // must not make playback fail before the queue reaches its
+                // PCM enqueue/start path.
+                Some(reply(msg, &[0], &[]))
+            }
+            9817 | 9818 => {
+                if let Some(queue) = scalar(0) {
+                    log!(
+                        "xnu: application audio queue {queue} {} property listener {:#x}",
+                        if id == 9817 { "add" } else { "remove" },
+                        scalar(1).unwrap_or(0)
+                    );
+                }
+                // Completion listeners are only needed by clients observing
+                // state transitions. Accepting registration preserves the
+                // startup path; playback callbacks are delivered separately.
+                Some(reply(msg, &[0], &[]))
+            }
+            9819 => {
+                let value = if let (Some(queue), Some(parameter)) = (scalar(0), scalar(1)) {
+                    self.audio
+                        .app_queues
+                        .get(&(self.pid, queue))
+                        .and_then(|state| (parameter == 1).then_some(state.volume.unwrap_or(1.0)))
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                Some(reply(msg, &[0, value.to_bits()], &[]))
+            }
             9820 => {
                 if let Some(queue) = scalar(0) {
                     if let Some(state) = self.audio.app_queues.get_mut(&(self.pid, queue)) {
